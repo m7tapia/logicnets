@@ -4,7 +4,6 @@ import torch.nn as nn
 from functools import reduce
 from os.path import realpath
 
-from pyverilator import PyVerilator
 
 from brevitas.core.quant import QuantType
 from brevitas.nn import QuantHardTanh
@@ -19,7 +18,10 @@ from logicnets.nn import (
     calculate_bits,
     SparseLinearNeq
 )
-from models import MnistNeqModel
+if __package__:
+    from .models import MnistNeqModel
+else:
+    from models import MnistNeqModel
 
 def to_twos_complement(val, bits):
     # print(val)
@@ -155,7 +157,6 @@ class AveragingMnistNeqModel(nn.Module):
                 )
         else:
             outputs = torch.stack([model(x) for model in self.ensemble], dim=0)
-        outputs = outputs.cuda()
         if self.shared_output_layer:
             outputs = self.ensemble[-1](outputs)
             # Sum every out_length elements to get the final output
@@ -257,6 +258,8 @@ class AveragingMnistNeqModel(nn.Module):
     ):
         self.verilog_dir = realpath(verilog_dir)
         self.top_module_filename = top_module_filename
+        from pyverilator import PyVerilator
+
         self.dut = PyVerilator.build(f"{self.verilog_dir}/{self.top_module_filename}", verilog_path=[self.verilog_dir], build_dir=f"{self.verilog_dir}/verilator")
         self.is_verilog_inference = True
         self.logfile = logfile

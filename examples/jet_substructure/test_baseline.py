@@ -84,7 +84,7 @@ class NetworkTests(unittest.TestCase):
             self.assertFalse(torch.equal(p, old))
 
     def test_paper_variant(self):
-        c = run.config(Namespace(members=4, epochs=2, member_bits=2,
+        c = run.config(Namespace(mnist=False, members=4, epochs=2, member_bits=2,
                                  aggregation='mean', seed=None, limit=128))
         self.assertEqual(c['seed'], 8766)
         a = run.build(c).train()
@@ -110,7 +110,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(pred.tolist(), [0, 1, 0, 1])
 
     def test_validation_selection_and_strict_reload(self):
-        c = run.config(Namespace(members=4, epochs=3, member_bits=2,
+        c = run.config(Namespace(mnist=False, members=4, epochs=3, member_bits=2,
                                  aggregation='mean', seed=7, limit=96))
         c['batch_size'] = 32
         labels = torch.arange(128) % 5
@@ -159,3 +159,45 @@ class DataTests(unittest.TestCase):
         self.assertEqual(len(np.unique(np.concatenate([d[2] for d in (train, val, test)]))),
                          32768+8192+166000)
         torch.testing.assert_close(train[0].mean(0), torch.zeros(16), atol=1e-6, rtol=0)
+
+    def test_mnist(self):
+        train, val, test = run.split_mnist(0)
+        self.assertEqual([d[0].shape for d in (train, val, test)],
+                         [(55000, 784), (5000, 784), (10000, 784)])
+        ids = np.concatenate([d[2] for d in (train, val, test)])
+        np.testing.assert_array_equal(np.sort(ids), np.arange(70000))
+        self.assertEqual(set(train[1].tolist()), set(range(10)))
+        self.assertAlmostEqual(train[0].min().item(), -.1307/.3081, places=6)
+        self.assertAlmostEqual(train[0].max().item(), .8693/.3081, places=6)
+        c = run.config(Namespace(mnist=True, members=4, epochs=5, member_bits=2,
+                                 aggregation='mean', seed=None, limit=0))
+        m = run.build(c).train()
+        self.assertEqual(len(m.ensemble[1:-1]), 4)
+        for net in m.ensemble[1:-1]:
+            self.assertEqual(net.num_neurons, [784, 600, 300, 300, 10])
+            for layer in net.module_list:
+                self.assertEqual((layer.width_n, layer.fan_in), (16, 4))
+                self.assertEqual(int(layer.output_quant.get_scale_factor_bits()[1]), 2)
+        y = run.logits(m, train[0][:64])
+        self.assertEqual(y.shape, (64, 10))
+        torch.nn.functional.cross_entropy(y, train[1][:64]).backward()
+        for net in m.ensemble[1:-1]:
+            grad = net.module_list[0].fc1.weight.grad
+            self.assertTrue(torch.isfinite(grad).all() and grad.abs().sum() > 0)
+
+    def test_larger_jets(self):
+        for count, bits in [(16, 2), (32, 4)]:
+            c = run.config(Namespace(mnist=False, members=count, epochs=10, member_bits=2,
+                                     aggregation='mean', seed=None, limit=32768))
+            model = run.build(c)
+            members = model.ensemble[1:-1]
+            self.assertEqual(len(members), count)
+            for net in members:
+                self.assertEqual(net.num_neurons, [16, 64, 5])
+                self.assertEqual(int(net.module_list[0].input_quant.get_scale_factor_bits()[1]), bits)
+            x = torch.randn(64, 16)
+            out = run.logits(model, x)
+            self.assertEqual(out.shape, (64, 5))
+            torch.nn.functional.cross_entropy(out, torch.arange(64) % 5).backward()
+            for net in members:
+                self.assertGreater(net.module_list[-1].fc4.weight.grad.abs().sum().item(), 0)

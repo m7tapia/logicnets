@@ -29,7 +29,6 @@ from brevitas.core.quant import QuantType
 from brevitas.core.scaling import ScalingImplType
 from brevitas.nn import QuantHardTanh, QuantReLU
 
-from pyverilator import PyVerilator
 
 # from polylut.quant import QuantBrevitasActivation
 # from polylut.nn import (
@@ -173,6 +172,8 @@ class MnistNeqModel(nn.Module):
     ):
         self.verilog_dir = realpath(verilog_dir)
         self.top_module_filename = top_module_filename
+        from pyverilator import PyVerilator
+
         self.dut = PyVerilator.build(
             f"{self.verilog_dir}/{self.top_module_filename}",
             verilog_path=[self.verilog_dir],

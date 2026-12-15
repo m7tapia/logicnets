@@ -1,5 +1,6 @@
-"""Local, validation-selected JSC runs. No tracker or simulator needed."""
+"""Validation-selected JSC and MNIST NeuraLUT runs. No tracker or simulator needed."""
 import argparse
+import gzip
 import hashlib
 import json
 import platform
@@ -65,15 +66,39 @@ def split_jets(x, y, ids, limit, valid=8192):
             for idx in (train, val, test)]
 
 
+def split_mnist(limit):
+    from torchvision.datasets import MNIST
+
+    root = HERE.parent / 'mnist/mnist_data'
+    for name, digest in MNIST.resources:
+        path = root / 'MNIST/raw' / name
+        if hashlib.md5(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f'Wrong MNIST input: {name}')
+        if gzip.decompress(path.read_bytes()) != path.with_suffix('').read_bytes():
+            raise ValueError(f'Unpacked file mismatch: {name}')
+    train, val = train_test_split(np.arange(60000), test_size=5000, random_state=43)
+    if not 0 <= limit <= len(train):
+        raise ValueError('Invalid MNIST training size')
+    full, test = MNIST(root, train=True), MNIST(root, train=False)
+
+    def tensors(dataset, idx, offset=0):
+        x = dataset.data[idx].reshape(-1, 784).float().div_(255)
+        return x.sub_(.1307).div_(.3081), dataset.targets[idx], idx + offset
+
+    return tensors(full, train[:limit or None]), tensors(full, val), tensors(test, np.arange(10000), 60000)
+
+
 def config(args):
     name = f'averaging_small_{"inp_bit4_" if args.members == 32 else ""}ensemble_size{args.members}'
     path = HERE / 'averaging_small_final' / name / 'hparams.yml'
+    if args.mnist:
+        path = HERE.parent / 'mnist/averaging_xs_1/w16_ensemble_size4_smaller_fanin/hparams.yml'
     c = yaml.safe_load(path.read_text())
     c.update(gpu=False, epochs=args.epochs, aggregation=args.aggregation,
              shared_output_bitwidth=args.member_bits, limit=args.limit,
              optimizer='AdamW', betas=[.5, .999], loss='cross_entropy',
              schedule='CosineAnnealingWarmRestarts', period_epochs=100,
-             source=str(path.relative_to(HERE)))
+             source=str(path.relative_to(HERE.parent if args.mnist else HERE)))
     if args.seed is not None:
         c['seed'] = args.seed
     return c
@@ -83,6 +108,9 @@ def build(c):
     random.seed(c['seed'])
     np.random.seed(c['seed'])
     torch.manual_seed(c['seed'])
+    if c['input_length'] == 784:
+        from mnist.ensemble import AveragingMnistNeqModel
+        return AveragingMnistNeqModel(c, c['ensemble_size'])
     return AveragingJetNeqModel(c, c['ensemble_size'])
 
 
@@ -112,7 +140,15 @@ def fit(c, train, val, out):
     size = c['batch_size']
     if len(x) % size == 1:
         raise ValueError('BatchNorm needs more than one row in final batch')
-    optimizer = torch.optim.AdamW(model.parameters(), lr=c['learning_rate'],
+    params = model.parameters()
+    if c['weight_decay']:
+        # Mirror mnist/training_methods.py exclusions.
+        decay, exempt = [], []
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                (exempt if any(k in name for k in ('bn', 'bias', 'learned_value')) else decay).append(p)
+        params = [dict(params=decay), dict(params=exempt, weight_decay=0.)]
+    optimizer = torch.optim.AdamW(params, lr=c['learning_rate'],
                                   betas=c['betas'], weight_decay=c['weight_decay'])
     steps = (len(x) + size - 1) // size
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
@@ -166,6 +202,7 @@ def dump(path, obj):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
+    parser.add_argument('--mnist', action='store_true', help='MNIST width 16, requires PYTHONPATH=examples')
     parser.add_argument('--members', type=int, choices=[4, 16, 32], default=4)
     parser.add_argument('--member-bits', type=int, choices=[2, 3], default=2)
     parser.add_argument('--aggregation', choices=['mean', 'sum'], default='mean')
@@ -175,6 +212,8 @@ def main():
     parser.add_argument('--test', action='store_true', help='score frozen best validation model')
     parser.add_argument('--replay', action='store_true', help='verify an existing run')
     args = parser.parse_args()
+    if args.mnist and args.members != 4:
+        parser.error('Only MNIST size 4 is configured')
     torch.set_num_threads(4)
     torch.use_deterministic_algorithms(True)
     out = args.out
@@ -198,9 +237,16 @@ def main():
                     split='20% test seed 42, 8192 validation seed 43, then training prefix',
                     selection='first maximum validation correct', checkpoint='best.pt',
                     deviations='OpenML substitute, independent split and budget')
+        if args.mnist:
+            from torchvision.datasets import MNIST
+            info.update(dataset='MNIST IDX', md5=dict(MNIST.resources),
+                        preprocessing='flatten 784, /255, normalize .1307/.3081',
+                        split='official test (IDs +60000), validation 5000 seed 43, then training prefix',
+                        deviations='validation split, budget')
         dump(record, info)
     try:
-        data = split_jets(*read_jets(DATA), c['limit'])
+        data = (split_mnist(c['limit']) if c['input_length'] == 784
+                else split_jets(*read_jets(DATA), c['limit']))
         splits = {key: dict(n=len(ids), sha256=hashlib.sha256(ids.tobytes()).hexdigest())
                   for key, (_, _, ids) in zip(['train', 'validation', 'test'], data)}
         train, val, test = data
