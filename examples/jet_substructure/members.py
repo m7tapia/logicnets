@@ -1,5 +1,6 @@
 """Frozen hybrid JSC NeuraLUT members. All IDs are zero-based."""
 import itertools
+import math
 import random
 from numbers import Integral
 
@@ -81,13 +82,25 @@ def slice_model(model, ids):
     return small.eval().requires_grad_(False)
 
 
+def tie_split_accuracy(scores, labels):
+    """Fraction correct with uniform top-tie credit, over rows, optionally per member."""
+    if scores.ndim not in (2, 3) or labels.shape != (len(scores),) or not len(scores):
+        raise ValueError('Expected nonempty [rows, (members,) classes] and row labels')
+    top = scores == scores.amax(-1, keepdim=True)
+    # Integer units make equal fractional totals tie exactly (60 units for five classes).
+    units = math.lcm(*range(1, scores.size(-1)+1))
+    true = top[torch.arange(len(labels), device=labels.device), ..., labels]
+    credit = true * (units // top.sum(-1))
+    return credit.sum(0).double() / (len(labels)*units)
+
+
 @torch.no_grad()
-def selections(scores, labels, aggregation, random_seeds):
+def selections(scores, labels, aggregation, random_seeds, retained_size=None):
     """Nested retained sets on pruning rows only. Do not pick a best random seed."""
     if not torch.isfinite(scores).all() or len(labels) != len(scores) or len(labels) == 0:
         raise ValueError('Invalid selection batch')
     members = list(range(scores.size(1)))
-    accuracy = (scores.argmax(2) == labels[:, None]).double().mean(0)
+    accuracy = tie_split_accuracy(scores, labels)
     order = sorted(members, key=lambda i: (-accuracy[i].item(), i))
 
     def prefixes(order):
@@ -111,4 +124,8 @@ def selections(scores, labels, aggregation, random_seeds):
     if len(members) == 4:
         paths['exhaustive'] = [list(ids) for k in range(1, 5)
                                for ids in itertools.combinations(members, k)]
+    elif retained_size is not None:
+        if not 1 <= retained_size <= len(members):
+            raise ValueError('Invalid retained size')
+        paths['exhaustive'] = [list(ids) for ids in itertools.combinations(members, retained_size)]
     return paths

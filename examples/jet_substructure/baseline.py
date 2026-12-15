@@ -22,13 +22,14 @@ from sklearn.preprocessing import StandardScaler
 from torch.nn.functional import cross_entropy
 
 from ensemble import AveragingJetNeqModel
+from members import tie_split_accuracy
 
 HERE = Path(__file__).parent
 DATA = Path('runs/jets.arff')
 MD5 = 'b0cade1d843feb6199c746918453c378'
 
 
-def read_jets(path):
+def read_jets(path, rows=None):
     if hashlib.md5(path.read_bytes()).hexdigest() != MD5:
         raise ValueError('Expected OpenML 42468 v1, file 21854360')
     schema = yaml.safe_load((HERE / 'config/yaml_IP_OP_config.yml').read_text())
@@ -43,8 +44,17 @@ def read_jets(path):
                 header.append(line.split()[1])
         if header != features + ['class']:
             raise ValueError(header)
-        frame = pd.read_csv(stream, names=header, float_precision='round_trip')
-    if frame.shape != (830000, 17):
+        skip = None
+        if rows is not None:
+            # The pinned source is a single ARFF. Parse only the requested records.
+            include = np.zeros(830000, dtype=bool)
+            include[rows] = True
+            if include.sum() != len(rows) or (rows < 0).any():
+                raise ValueError('Invalid or duplicate row ID')
+            def skip(i):
+                return not include[i]
+        frame = pd.read_csv(stream, names=header, float_precision='round_trip', skiprows=skip)
+    if frame.shape != (830000 if rows is None else len(rows), 17):
         raise ValueError(frame.shape)
     x = frame[features].astype('float32')
     y = pd.Categorical(frame['class'], categories=labels).codes.astype('int64')
@@ -52,6 +62,11 @@ def read_jets(path):
         raise ValueError('Bad features or labels')
     # Remove repeated feature vectors before splitting, including conflicting labels.
     keep = ~x.duplicated(keep=False)
+    if rows is not None:
+        if not keep.all():
+            raise ValueError('Unexpected duplicate vectors')
+        order = np.argsort(np.argsort(rows))
+        return x.values[order], y[order], rows
     return x.values[keep], y[keep], np.flatnonzero(keep)
 
 
@@ -130,8 +145,17 @@ def evaluate(model, data):
         raise FloatingPointError('Nonfinite evaluation')
     pred = scores.argmax(1)
     correct = int((pred == y).sum())
-    return dict(correct=correct, n=len(y), accuracy=100*correct/len(y),
-                loss=cross_entropy(scores, y).item()), pred.numpy()
+    metrics = dict(correct=correct, n=len(y), accuracy=100*correct/len(y),
+                   loss=cross_entropy(scores, y).item())
+    if model.model_config.get('accuracy_rule') == 'tie_split':
+        scale, _ = model.output_quant_layer.output_quant.get_scale_factor_bits()
+        factor = model.num_models if model.model_config['aggregation'] == 'mean' else 1
+        raw = scores * factor / scale
+        codes = raw.round()
+        torch.testing.assert_close(raw, codes, atol=1e-4, rtol=0)
+        metrics['tie_split_accuracy_pct'] = 100*tie_split_accuracy(codes, y).item()
+        metrics['code_ties'] = int(((codes == codes.amax(1, keepdim=True)).sum(1) > 1).sum())
+    return metrics, pred.numpy()
 
 
 def fit(c, train, val, out):
@@ -157,6 +181,7 @@ def fit(c, train, val, out):
     generator = None
     if 'shuffle_seed' in c:
         generator = torch.Generator().manual_seed(c['shuffle_seed'])
+    criterion = "tie_split_accuracy_pct" if c.get("accuracy_rule") == "tie_split" else "correct"
     best = -1
     start = time.monotonic()
     for epoch in range(1, c['epochs'] + 1):
@@ -180,8 +205,8 @@ def fit(c, train, val, out):
         with (out/'epochs.jsonl').open('a') as f:
             print(json.dumps(row), file=f)
         print(row, flush=True)
-        if metrics['correct'] > best:
-            best = metrics['correct']
+        if metrics[criterion] > best:
+            best = metrics[criterion]
             torch.save(dict(weights=model.state_dict(), epoch=epoch, config=json.dumps(c),
                             validation=json.dumps(metrics)), out/'best.pt')
     return time.monotonic()-start

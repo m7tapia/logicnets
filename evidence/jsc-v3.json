@@ -1,0 +1,24 @@
+{
+  "dataset": "OpenML 42468 v1",
+  "encoding": "zero-based ARFF data rows, ordered little-endian int64",
+  "md5": "b0cade1d843feb6199c746918453c378",
+  "protocol": "jsc-v3",
+  "splits": {
+    "checkpoint": {
+      "n": 32768,
+      "sha256": "75d01f74cc620be5b879e4fc89c666e3d0fcadac94881618608f0f5ce9b6db12"
+    },
+    "explore": {
+      "n": 16384,
+      "sha256": "f52337afa8a4085faa8222f21c92c44a987ba3537701dbe91349ea49efeaf9d0"
+    },
+    "pruning": {
+      "n": 16384,
+      "sha256": "6ab4dbe594a17cc9609d9d4e28b36fd7747e18b70af1d1c11b77837bc0a988d6"
+    },
+    "train": {
+      "n": 524288,
+      "sha256": "0f0d42fc9237be41d5e08ca06afd6477d37574a4d5ae27afa0fe6e94bd7aa7fa"
+    }
+  }
+}
