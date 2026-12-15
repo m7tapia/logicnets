@@ -33,7 +33,7 @@ def get_int_state_space(bits: int, signed: bool, narrow_range: bool):
     end = int(
         start + 2 ** (bits) - int(narrow_range)
     )  # calculate the maximum of the range
-    state_space = torch.as_tensor(range(start, end)).cuda()
+    state_space = torch.arange(start, end)
     return state_space
 
 
@@ -48,8 +48,8 @@ def get_float_state_space(
     if quant_type == QuantType.INT:
         bin_state_space = get_int_state_space(bits, signed, narrow_range)
     elif quant_type == QuantType.BINARY:
-        bin_state_space = torch.as_tensor([-1.0, 1.0]).cuda()
-    state_space = scale_factor * bin_state_space
+        bin_state_space = torch.as_tensor([-1.0, 1.0])
+    state_space = scale_factor * bin_state_space.to(torch.as_tensor(scale_factor).device)
     return state_space
 
 

@@ -633,13 +633,12 @@ class SparseLinearNeq(nn.Module):
     def lut_forward(self, x: Tensor) -> Tensor:
         if self.apply_input_quant:
             x = self.input_quant(x) # Use this to fetch the bin output of the input, if the input isn't already in binary format
-        x = x.cuda()
-        y = torch.zeros((x.shape[0],self.out_features))
+        y = torch.zeros((x.shape[0], self.out_features), device=x.device)
         # Perform table lookup for each neuron output
         for i in range(self.out_features):
             indices, input_perm_matrix, float_output_states, bin_output_states = self.neuron_truth_tables[i]
             connected_input = x[:,indices]
-            y[:,i] = self.table_lookup(connected_input, input_perm_matrix.cuda(), bin_output_states)
+            y[:,i] = self.table_lookup(connected_input, input_perm_matrix.to(x.device), bin_output_states)
         return y
 
     def forward(self, x: Tensor) -> Tensor:
@@ -718,7 +717,7 @@ class SparseLinearNeq(nn.Module):
             # Generate a matrix containing all possible input states
             input_permutation_matrix = generate_permutation_matrix(
                 connected_state_space
-            ).cuda()  # matrix of all input combinations
+            ).to(self.imask.device)  # matrix of all input combinations
             bin_input_permutation_matrix = generate_permutation_matrix(
                 bin_connected_state_space
             )
@@ -934,13 +933,12 @@ class SparseLinearNeq_mask(nn.Module):
     def lut_forward(self, x: Tensor) -> Tensor:
         if self.apply_input_quant:
             x = self.input_quant(x) # Use this to fetch the bin output of the input, if the input isn't already in binary format
-        x = x.cuda()
-        y = torch.zeros((x.shape[0],self.out_features))
+        y = torch.zeros((x.shape[0], self.out_features), device=x.device)
         # Perform table lookup for each neuron output
         for i in range(self.out_features):
             indices, input_perm_matrix, float_output_states, bin_output_states = self.neuron_truth_tables[i]
             connected_input = x[:,indices]
-            y[:,i] = self.table_lookup(connected_input, input_perm_matrix.cuda(), bin_output_states)
+            y[:,i] = self.table_lookup(connected_input, input_perm_matrix.to(x.device), bin_output_states)
         return y
 
     def forward(self, x: Tensor) -> Tensor:
@@ -999,7 +997,7 @@ class SparseLinearNeq_mask(nn.Module):
                 num_permutations = input_permutation_matrix.shape[0]
                 padded_perm_matrix = torch.zeros((num_permutations, self.in_features))
                 padded_perm_matrix[:,indices] = input_permutation_matrix
-                padded_perm_matrix = padded_perm_matrix.cuda()
+                padded_perm_matrix = padded_perm_matrix.to(self.fc.weight.device)
 
                 # print(input_permutation_matrix.shape)
                 # print(self.forward(padded_perm_matrix)[:,n])
@@ -1025,7 +1023,7 @@ class SparseLinearNeq_mask(nn.Module):
                 # print(output_quant.get_scale_factor_bits())
                 ranges = [(16*i,16*(i+1)) for i in range(len(output_quants))]
                 # print(ranges)
-                if len(output_quants) == 1:
+                if self.output_quant is not None:
                     output_states = self.output_quant(self.forward(padded_perm_matrix))[:,n] # Calculate float for the current input
                 else:
                     # print(ranges)
@@ -1034,7 +1032,7 @@ class SparseLinearNeq_mask(nn.Module):
                     output_states = torch.cat([output_quant(self.forward(padded_perm_matrix)[:,input_feats*i:input_feats*(i+1)]) for i,output_quant in enumerate(output_quants)], dim=1)[:,n]
                 for output_quant in output_quants:            
                     output_quant.bin_output()
-                if len(output_quants) == 1:
+                if self.output_quant is not None:
                     bin_output_states = self.output_quant(self.forward(padded_perm_matrix))[:,n] # Calculate bin for the current input
                 else:
                     input_feats = self.in_features

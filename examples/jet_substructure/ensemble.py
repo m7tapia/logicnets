@@ -123,44 +123,27 @@ class AveragingJetNeqModel(nn.Module):
             return self.verilog_forward(x)
         return self.pytorch_forward(x)
     
+    def hybrid_outputs(self, x):
+        """Return [batch, member, class] after the common output quantizer."""
+        if not (self.shared_input_layer and self.shared_output_layer):
+            raise ValueError("Hybrid input and output layers required")
+        inputs = self.ensemble[0](x).split(self.input_length, dim=1)
+        outputs = torch.cat([net(batch) for net, batch in zip(self.ensemble[1:-1], inputs)], dim=1)
+        return self.ensemble[-1](outputs).view(-1, self.num_models, self.output_length)
+
     def pytorch_forward(self, x):
+        if self.shared_input_layer and self.shared_output_layer:
+            return self.hybrid_outputs(x).sum(dim=1)
         if self.shared_input_layer:
-            x = self.ensemble[0](x) # input_quant_layer
-            if self.shared_output_layer:
-                outputs = self.ensemble[1](
-                    x[:, 0 : self.input_length]
-                )
-                for i in range(1, self.num_models):
-                    outputs = torch.cat(
-                        (
-                            outputs,
-                            self.ensemble[i + 1](
-                                x[:, i * self.input_length : (i + 1) * self.input_length]
-                            ),
-                        ),
-                        dim=1,
-                    )
-            else:
-                outputs = torch.stack(
-                    [
-                        self.ensemble[i + 1](
-                            x[:, i * self.input_length : (i + 1) * self.input_length]
-                        )
-                        for i in range(0, self.num_models)
-                    ],
-                    dim=0,
-                )
+            inputs = self.ensemble[0](x).split(self.input_length, dim=1)
+            outputs = torch.stack([net(batch) for net, batch in zip(self.ensemble[1:], inputs)])
         else:
             outputs = torch.stack([model(x) for model in self.ensemble], dim=0)
         if self.shared_output_layer:
             outputs = self.ensemble[-1](outputs)
-            # Sum every out_length elements to get the final output
-            outputs = outputs.view(-1, self.num_models, self.output_length)
-            outputs = outputs.sum(dim=1) 
-        else:
-            outputs = outputs.mean(dim=0)
-        return outputs
-    
+            return outputs.view(-1, self.num_models, self.output_length).sum(dim=1)
+        return outputs.mean(dim=0)
+
     def verilog_forward(self, x):
         # for name,module in self.named_modules():
         #     if isinstance(module, SparseLinearNeq):
