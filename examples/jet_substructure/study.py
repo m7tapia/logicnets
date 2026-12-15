@@ -17,7 +17,7 @@ from sklearn.preprocessing import StandardScaler
 from torch.nn.functional import cross_entropy
 
 import baseline
-from members import member_outputs, selections, subset_logits
+from members import member_outputs, selections, slice_model, subset_logits
 
 SEEDS = (1101, 1102, 1103)
 SIZES = (4, 16)
@@ -50,7 +50,7 @@ def configuration(n, seed, smoke=False):
     if n not in SIZES or seed not in SEEDS:
         raise ValueError('Unplanned size or seed')
     c = baseline.config(argparse.Namespace(mnist=False, members=n, seed=seed, member_bits=2,
-                                           epochs=2 if smoke else 100, aggregation='mean',
+                                           epochs=20 if smoke else 100, aggregation='mean',
                                            limit=2048 if smoke else 524288))
     c.update(protocol='jsc-v2', family='NeuraLUT-XS', shuffle_seed=seed+10000, smoke=smoke)
     return c
@@ -180,6 +180,15 @@ def select_run(out, c, splits, checkpoint, pruning):
     codes = (scores/scale).round()
     torch.testing.assert_close(codes*scale, scores, atol=1e-6, rtol=1e-6)
     paths = selections(scores, y, c['aggregation'], RANDOM_SEEDS)
+    # Check a prespecified physical reduction on every pruning batch before caching metrics.
+    retained = paths['greedy'][1 if model.num_models == 4 else 3]
+    small = slice_model(model, retained)
+    for b, batch_scores in zip(x.split(c['batch_size']), scores.split(c['batch_size'])):
+        torch.testing.assert_close(member_outputs(small, b), batch_scores[:, retained, :],
+                                   rtol=0, atol=0)
+        torch.testing.assert_close(baseline.logits(small, b),
+                                   subset_logits(batch_scores, retained, c['aggregation']),
+                                   rtol=0, atol=0)
     results = {}
     for ids in sorted({tuple(s) for path in paths.values() for s in path}):
         logits = subset_logits(scores, ids, c['aggregation'])
@@ -187,7 +196,7 @@ def select_run(out, c, splits, checkpoint, pruning):
     result = dict(**provenance(), checkpoint_sha256=record['sha256'], smoke=c['smoke'],
                   role='smoke_train_slice' if c['smoke'] else 'pruning', n=len(rows),
                   rows_sha256=digest(rows.astype('<i8').tobytes()), paths=paths,
-                  metrics=results, seconds=time.monotonic()-start)
+                  verified_slice=retained, metrics=results, seconds=time.monotonic()-start)
     with (out/'selection.json').open('x') as f:
         json.dump(result, f, indent=2, allow_nan=False)
     print('Selection diagnostics only', len(results), 'distinct subsets')
