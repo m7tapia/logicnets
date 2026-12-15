@@ -63,3 +63,6 @@ MANIFEST
 
 # Per-project virtualenvs
 .venv*/
+
+# Local experiment inputs and checkpoints
+/runs/

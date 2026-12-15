@@ -651,23 +651,19 @@ class SparseLinearNeq(nn.Module):
             if self.input_post_transform is not None:
                 x = self.input_post_transform(x)
             x = x[:, self.imask]
-            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.fan_in)
-            residual0 = self.res0(x)
-            x = self.fc1(x)
-            x = self.relu(x)
-            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
-            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.width_n)
-            x = self.fc2(x)
-            x = x + residual0
-            x = self.relu(x)
-            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
+            # One independent MLP per neuron. Batched products avoid materializing
+            # width copies of every input for each hidden projection.
+            def project(layer, features):
+                weight = layer.weight.view(self.out_features, self.width_n, -1)
+                result = torch.bmm(features.transpose(0, 1), weight.transpose(1, 2))
+                return result.transpose(0, 1) + layer.bias.view(self.out_features, self.width_n)
+
+            residual0 = project(self.res0, x)
+            x = self.relu(project(self.fc1, x))
+            x = self.relu(project(self.fc2, x) + residual0)
             residual1 = self.res1(x)
-            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.width_n)
-            x = self.fc3(x)
-            x = self.relu(x)
-            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
-            x = self.fc4(x)
-            x = x + residual1
+            x = self.relu(project(self.fc3, x))
+            x = self.fc4(x) + residual1
             if self.output_pre_transform is not None:
                 x = self.output_pre_transform(x)
             if self.apply_output_quant:
