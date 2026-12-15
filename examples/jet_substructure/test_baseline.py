@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -201,3 +203,23 @@ class DataTests(unittest.TestCase):
             torch.nn.functional.cross_entropy(out, torch.arange(64) % 5).backward()
             for net in members:
                 self.assertGreater(net.module_list[-1].fc4.weight.grad.abs().sum().item(), 0)
+
+
+    @unittest.skipUnless(run.DATA.exists(), 'download OpenML file for integration test')
+    def test_validation_only_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'integration'
+            cmd = [sys.executable, run.__file__, str(out), '--epochs', '2', '--limit', '2048']
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            record = json.loads((out/'run.json').read_text())
+            self.assertEqual(record['status'], 'complete')
+            self.assertEqual(len(record['commit']), 40)
+            self.assertEqual(record['config']['seed'], 8766)
+            self.assertEqual(record['splits']['train']['n'], 2048)
+            self.assertIn('torch', record['packages'])
+            self.assertIn('dirty', record)
+            self.assertNotIn('test', record)
+            self.assertFalse((out/'predictions.npz').exists())
+            self.assertTrue((out/record['checkpoint']).exists())
+            subprocess.run([sys.executable, run.__file__, str(out), '--replay'],
+                           check=True, stdout=subprocess.DEVNULL)
