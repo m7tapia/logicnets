@@ -153,12 +153,17 @@ def fit(c, train, val, out):
     steps = (len(x) + size - 1) // size
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer, T_0=steps*c['period_epochs'])
+    # Legacy runs use the global RNG. Paired studies isolate batch order from model size.
+    generator = None
+    if 'shuffle_seed' in c:
+        generator = torch.Generator().manual_seed(c['shuffle_seed'])
     best = -1
     start = time.monotonic()
     for epoch in range(1, c['epochs'] + 1):
         model.train()
         total = 0.
-        for i in torch.randperm(len(x)).split(size):
+        order = torch.randperm(len(x), generator=generator)
+        for i in order.split(size):
             optimizer.zero_grad(set_to_none=True)
             loss = cross_entropy(logits(model, x[i]), y[i])
             if not torch.isfinite(loss):
@@ -170,6 +175,8 @@ def fit(c, train, val, out):
         metrics, _ = evaluate(model, val)
         row = dict(epoch=epoch, train_loss=total/len(y), validation=metrics,
                    seconds=time.monotonic()-start)
+        if generator is not None:
+            row['permutation_sha256'] = hashlib.sha256(order.numpy().tobytes()).hexdigest()
         with (out/'epochs.jsonl').open('a') as f:
             print(json.dumps(row), file=f)
         print(row, flush=True)
