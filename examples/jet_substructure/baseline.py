@@ -1,0 +1,236 @@
+"""Local, validation-selected JSC runs. No tracker or simulator needed."""
+import argparse
+import hashlib
+import json
+import platform
+import random
+import shlex
+import subprocess
+import sys
+import time
+import traceback
+from importlib import metadata
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from torch.nn.functional import cross_entropy
+
+from ensemble import AveragingJetNeqModel
+
+HERE = Path(__file__).parent
+DATA = Path('runs/jets.arff')
+MD5 = 'b0cade1d843feb6199c746918453c378'
+
+
+def read_jets(path):
+    if hashlib.md5(path.read_bytes()).hexdigest() != MD5:
+        raise ValueError('Expected OpenML 42468 v1, file 21854360')
+    schema = yaml.safe_load((HERE / 'config/yaml_IP_OP_config.yml').read_text())
+    features = [name[2:] for name in schema['Inputs']]
+    labels = [name[2:] for name in schema['Labels']]
+    with path.open() as stream:
+        header = []
+        for line in stream:
+            if line.strip() == '@DATA':
+                break
+            if line.startswith('@ATTRIBUTE'):
+                header.append(line.split()[1])
+        if header != features + ['class']:
+            raise ValueError(header)
+        frame = pd.read_csv(stream, names=header, float_precision='round_trip')
+    if frame.shape != (830000, 17):
+        raise ValueError(frame.shape)
+    x = frame[features].astype('float32')
+    y = pd.Categorical(frame['class'], categories=labels).codes.astype('int64')
+    if not np.isfinite(x.values).all() or set(y) != set(range(5)):
+        raise ValueError('Bad features or labels')
+    # Remove repeated feature vectors before splitting, including conflicting labels.
+    keep = ~x.duplicated(keep=False)
+    return x.values[keep], y[keep], np.flatnonzero(keep)
+
+
+def split_jets(x, y, ids, limit, valid=8192):
+    pool, test = train_test_split(np.arange(len(y)), test_size=.2, random_state=42)
+    train, val = train_test_split(pool, test_size=valid, random_state=43)
+    if limit < 0 or limit > len(train):
+        raise ValueError('Invalid training size')
+    train = train[:limit or None]
+    scaler = StandardScaler().fit(x[train])
+    return [(torch.from_numpy(scaler.transform(x[idx])), torch.from_numpy(y[idx]), ids[idx])
+            for idx in (train, val, test)]
+
+
+def config(args):
+    name = f'averaging_small_{"inp_bit4_" if args.members == 32 else ""}ensemble_size{args.members}'
+    path = HERE / 'averaging_small_final' / name / 'hparams.yml'
+    c = yaml.safe_load(path.read_text())
+    c.update(gpu=False, epochs=args.epochs, aggregation=args.aggregation,
+             shared_output_bitwidth=args.member_bits, limit=args.limit,
+             optimizer='AdamW', betas=[.5, .999], loss='cross_entropy',
+             schedule='CosineAnnealingWarmRestarts', period_epochs=100,
+             source=str(path.relative_to(HERE)))
+    if args.seed is not None:
+        c['seed'] = args.seed
+    return c
+
+
+def build(c):
+    random.seed(c['seed'])
+    np.random.seed(c['seed'])
+    torch.manual_seed(c['seed'])
+    return AveragingJetNeqModel(c, c['ensemble_size'])
+
+
+def logits(model, x):
+    scores = model(x)  # hybrid forward sums AFTER the common output quantizer
+    if model.model_config['aggregation'] == 'mean':
+        return scores / model.num_models
+    return scores
+
+
+@torch.no_grad()
+def evaluate(model, data):
+    model.eval()
+    x, y, _ = data
+    scores = torch.cat([logits(model, batch) for batch in x.split(1024)])
+    if not torch.isfinite(scores).all():
+        raise FloatingPointError('Nonfinite evaluation')
+    pred = scores.argmax(1)
+    correct = int((pred == y).sum())
+    return dict(correct=correct, n=len(y), accuracy=100*correct/len(y),
+                loss=cross_entropy(scores, y).item()), pred.numpy()
+
+
+def fit(c, train, val, out):
+    model = build(c)
+    x, y, _ = train
+    size = c['batch_size']
+    if len(x) % size == 1:
+        raise ValueError('BatchNorm needs more than one row in final batch')
+    optimizer = torch.optim.AdamW(model.parameters(), lr=c['learning_rate'],
+                                  betas=c['betas'], weight_decay=c['weight_decay'])
+    steps = (len(x) + size - 1) // size
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        optimizer, T_0=steps*c['period_epochs'])
+    best = -1
+    start = time.monotonic()
+    for epoch in range(1, c['epochs'] + 1):
+        model.train()
+        total = 0.
+        for i in torch.randperm(len(x)).split(size):
+            optimizer.zero_grad(set_to_none=True)
+            loss = cross_entropy(logits(model, x[i]), y[i])
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f'Nonfinite loss at epoch {epoch}')
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+            total += loss.item()*len(i)
+        metrics, _ = evaluate(model, val)
+        row = dict(epoch=epoch, train_loss=total/len(y), validation=metrics,
+                   seconds=time.monotonic()-start)
+        with (out/'epochs.jsonl').open('a') as f:
+            print(json.dumps(row), file=f)
+        print(row, flush=True)
+        if metrics['correct'] > best:
+            best = metrics['correct']
+            torch.save(dict(weights=model.state_dict(), epoch=epoch, config=json.dumps(c),
+                            validation=json.dumps(metrics)), out/'best.pt')
+    return time.monotonic()-start
+
+
+def restore(out, c, val):
+    # Only load locally generated checkpoints from a trusted run.
+    checkpoint = torch.load(out/'best.pt', map_location='cpu', weights_only=True)
+    model = build(c)
+    model.load_state_dict(checkpoint['weights'], strict=True)
+    metrics, _ = evaluate(model, val)
+    if c != json.loads(checkpoint['config']) or metrics != json.loads(checkpoint['validation']):
+        raise ValueError('Checkpoint configuration or validation replay mismatch')
+    return model, checkpoint['epoch'], metrics
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], text=True).strip()
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + '\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--members', type=int, choices=[4, 16, 32], default=4)
+    parser.add_argument('--member-bits', type=int, choices=[2, 3], default=2)
+    parser.add_argument('--aggregation', choices=['mean', 'sum'], default='mean')
+    parser.add_argument('--epochs', type=int, default=100)
+    parser.add_argument('--seed', type=int)
+    parser.add_argument('--limit', type=int, default=32768, help='training rows, 0 for all')
+    parser.add_argument('--test', action='store_true', help='score frozen best validation model')
+    parser.add_argument('--replay', action='store_true', help='verify an existing run')
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    torch.use_deterministic_algorithms(True)
+    out = args.out
+    record = out/'run.json'
+    if args.replay:
+        info = json.loads(record.read_text())
+        c = info['config']
+        if info['status'] != 'complete' or args.test != ('test' in info):
+            parser.error('Replay requires a complete run and the original test policy')
+    else:
+        if args.epochs < 1:
+            parser.error('Set a positive epoch count')
+        c = config(args)
+        out.mkdir(parents=True, exist_ok=False)
+        info = dict(id=out.name, status='running', config=c, command=shlex.join([sys.executable, *sys.argv]),
+                    branch=git('branch', '--show-current'), commit=git('rev-parse', 'HEAD'),
+                    dirty=bool(git('status', '--porcelain')), python=sys.version,
+                    platform=platform.platform(), device='cpu', threads=torch.get_num_threads(),
+                    packages={d.name: d.version for d in metadata.distributions()},
+                    dataset='OpenML 42468 v1', md5=MD5, preprocessing='float32, exclude all duplicate X, train-only StandardScaler',
+                    split='20% test seed 42, 8192 validation seed 43, then training prefix',
+                    selection='first maximum validation correct', checkpoint='best.pt',
+                    deviations='OpenML substitute, independent split and budget')
+        dump(record, info)
+    try:
+        data = split_jets(*read_jets(DATA), c['limit'])
+        splits = {key: dict(n=len(ids), sha256=hashlib.sha256(ids.tobytes()).hexdigest())
+                  for key, (_, _, ids) in zip(['train', 'validation', 'test'], data)}
+        train, val, test = data
+        if not args.replay:
+            info['splits'] = splits
+            info['train_seconds'] = fit(c, train, val, out)
+        model, epoch, metrics = restore(out, c, val)
+        result = dict(best_epoch=epoch, validation=metrics, splits=splits,
+                      sha256=hashlib.sha256((out/'best.pt').read_bytes()).hexdigest())
+        if args.test:
+            result['test'], pred = evaluate(model, test)
+            if args.replay:
+                with np.load(out/'predictions.npz') as saved:
+                    for key, a in zip(('row', 'truth', 'prediction'), (test[2], test[1].numpy(), pred)):
+                        np.testing.assert_array_equal(saved[key], a)
+            else:
+                np.savez_compressed(out/'predictions.npz', row=test[2], truth=test[1].numpy(), prediction=pred)
+        if args.replay:
+            if any(info[k] != v for k, v in result.items()):
+                raise ValueError('Replay mismatch')
+        else:
+            info.update(result, status='complete')
+            dump(record, info)
+        print(result)
+    except Exception:
+        if not args.replay:
+            info.update(status='failed', error=traceback.format_exc())
+            dump(record, info)
+        raise
+
+
+if __name__ == '__main__':
+    main()
