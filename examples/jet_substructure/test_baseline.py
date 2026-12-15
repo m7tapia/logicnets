@@ -1,9 +1,15 @@
+import json
+import tempfile
 import unittest
+from argparse import Namespace
+
+import numpy as np
 from pathlib import Path
 
 import torch
 import yaml
 
+import baseline as run
 from ensemble import AveragingJetNeqModel
 
 
@@ -76,3 +82,80 @@ class NetworkTests(unittest.TestCase):
         for p, old in zip(params, before):
             self.assertTrue(torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0)
             self.assertFalse(torch.equal(p, old))
+
+    def test_paper_variant(self):
+        c = run.config(Namespace(members=4, epochs=2, member_bits=2,
+                                 aggregation='mean', seed=None, limit=128))
+        self.assertEqual(c['seed'], 8766)
+        a = run.build(c).train()
+        b = run.build(dict(c)).train()
+        expected = a(self.x)/4
+        self.assertGreater(expected.std().item(), 0)
+        torch.testing.assert_close(run.logits(b, self.x), expected, rtol=0, atol=0)
+        for net in a.ensemble[1:-1]:
+            self.assertEqual(int(net.module_list[-1].output_quant.get_scale_factor_bits()[1]), 2)
+        b.model_config['aggregation'] = 'sum'
+        torch.testing.assert_close(run.logits(b, self.x), expected*4)
+        labels = torch.arange(len(self.x)) % 5
+        self.assertNotEqual(torch.nn.functional.cross_entropy(expected, labels).item(),
+                            torch.nn.functional.cross_entropy(expected*4, labels).item())
+
+    def test_manual_accuracy_and_mode(self):
+        m = torch.nn.Identity()
+        m.model_config = {'aggregation': 'sum'}
+        scores = torch.tensor([[1., 0.], [0., 3.], [1., 1.], [-1., 0.]])
+        metrics, pred = run.evaluate(m, (scores, torch.tensor([0, 0, 0, 1]), None))
+        self.assertFalse(m.training)
+        self.assertEqual(metrics['accuracy'], 75)
+        self.assertEqual(pred.tolist(), [0, 1, 0, 1])
+
+    def test_validation_selection_and_strict_reload(self):
+        c = run.config(Namespace(members=4, epochs=3, member_bits=2,
+                                 aggregation='mean', seed=7, limit=96))
+        c['batch_size'] = 32
+        labels = torch.arange(128) % 5
+        train = self.x[:96], labels[:96], None
+        val = self.x[96:], labels[96:], None
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            run.fit(c, train, val, path)  # no test set available to fit
+            rows = [json.loads(s) for s in (path/'epochs.jsonl').read_text().splitlines()]
+            first = max(rows, key=lambda row: row['validation']['correct'])
+            model, epoch, metrics = run.restore(path, json.loads(json.dumps(c)), val)
+            self.assertEqual(epoch, first['epoch'])
+            self.assertEqual(metrics, first['validation'])
+            self.assertFalse(model.training)
+            restored, _, _ = run.restore(path, c, val)
+            torch.testing.assert_close(model(self.x), restored(self.x), rtol=0, atol=0)
+            with self.assertRaises(ValueError):
+                run.restore(path, dict(c, seed=5), val)
+
+
+class DataTests(unittest.TestCase):
+    def test_split_and_scaling(self):
+        x = np.random.default_rng(17).normal(size=(100, 16)).astype('float32')
+        ids = np.arange(100)
+        train, val, test = run.split_jets(x, ids % 5, ids, 0, valid=10)
+        self.assertEqual([len(d[2]) for d in (train, val, test)], [70, 10, 20])
+        np.testing.assert_array_equal(np.sort(np.concatenate([d[2] for d in (train, val, test)])), ids)
+        raw = x[train[2]]
+        np.testing.assert_allclose(val[0], (x[val[2]]-raw.mean(0))/raw.std(0), atol=1e-6)
+        x[np.r_[val[2], test[2]]] += 1000
+        again = run.split_jets(x, ids % 5, ids, 0, valid=10)
+        torch.testing.assert_close(again[0][0], train[0], rtol=0, atol=0)
+        for a, b in zip(again, [train, val, test]):
+            np.testing.assert_array_equal(a[2], b[2])
+            np.testing.assert_array_equal(a[1], b[2] % 5)
+
+    @unittest.skipUnless(run.DATA.exists(), 'download OpenML file for integration test')
+    def test_real_input_and_splits(self):
+        x, y, ids = run.read_jets(run.DATA)
+        self.assertEqual(x.shape, (830000, 16))
+        self.assertEqual(x.dtype, np.float32)
+        self.assertEqual(y.dtype, np.int64)
+        self.assertEqual(set(y), set(range(5)))
+        train, val, test = run.split_jets(x, y, ids, 32768)
+        self.assertEqual([len(d[2]) for d in (train, val, test)], [32768, 8192, 166000])
+        self.assertEqual(len(np.unique(np.concatenate([d[2] for d in (train, val, test)]))),
+                         32768+8192+166000)
+        torch.testing.assert_close(train[0].mean(0), torch.zeros(16), atol=1e-6, rtol=0)
