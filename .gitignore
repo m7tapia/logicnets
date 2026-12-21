@@ -66,3 +66,9 @@ MANIFEST
 
 # Local experiment inputs and checkpoints
 /runs/
+
+# Local research notes
+/TRAINING.md
+/PROGRESS.md
+/REPRODUCTION.md
+/STUDY.md
