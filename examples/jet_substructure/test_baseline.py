@@ -105,11 +105,69 @@ class NetworkTests(unittest.TestCase):
     def test_manual_accuracy_and_mode(self):
         m = torch.nn.Identity()
         m.model_config = {'aggregation': 'sum'}
+        m.shared_input_layer = m.shared_output_layer = True
         scores = torch.tensor([[1., 0.], [0., 3.], [1., 1.], [-1., 0.]])
         metrics, pred = run.evaluate(m, (scores, torch.tensor([0, 0, 0, 1]), None))
         self.assertFalse(m.training)
         self.assertEqual(metrics['accuracy'], 75)
         self.assertEqual(pred.tolist(), [0, 1, 0, 1])
+
+    def test_original_forward_matches_batched_projection(self):
+        # Verbatim body of SparseLinearNeq.forward at upstream 3eaeb444, including the imask
+        # gather and quantizers, so the comparison covers the code that produced archived results.
+        def original(self, x):
+            if self.apply_input_quant:
+                x = self.input_quant(x)
+            if self.input_post_transform is not None:
+                x = self.input_post_transform(x)
+            x = x[:, self.imask]
+            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.fan_in)
+            residual0 = self.res0(x)
+            x = self.fc1(x)
+            x = self.relu(x)
+            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
+            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.width_n)
+            x = self.fc2(x)
+            x = x + residual0
+            x = self.relu(x)
+            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
+            residual1 = self.res1(x)
+            x = x.repeat(1,1,self.width_n).reshape(x.size(0), x.size(1)*self.width_n, self.width_n)
+            x = self.fc3(x)
+            x = self.relu(x)
+            x = x.reshape(x.size(0), int(x.size(1)/self.width_n), self.width_n)
+            x = self.fc4(x)
+            x = x + residual1
+            if self.output_pre_transform is not None:
+                x = self.output_pre_transform(x)
+            if self.apply_output_quant:
+                x = self.output_quant(x)
+            return x
+
+        net = self.model.ensemble[1].double().eval()
+        first, last = net.module_list
+        # Unquantized core: exact agreement of values and every parameter gradient.
+        for layer, width in ((first, 16), (last, 64)):
+            layer.apply_input_quant = layer.apply_output_quant = False
+            x = torch.randn(33, width, dtype=torch.double, requires_grad=True)
+            new, old = layer(x), original(layer, x)
+            torch.testing.assert_close(new, old, rtol=1e-12, atol=1e-12)
+            params = [x] + [p for name, p in layer.named_parameters() if name.startswith(('fc', 'res'))]
+            weights = torch.randn_like(new)
+            for a, b in zip(torch.autograd.grad(new, params, weights),
+                            torch.autograd.grad(old, params, weights)):
+                torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+        # With quantizers on, float64 codes must agree exactly.
+        first.apply_input_quant = first.apply_output_quant = True
+        x = torch.randn(256, 16, dtype=torch.double)
+        torch.testing.assert_close(first(x), original(first, x), rtol=0, atol=0)
+
+    def test_aggregation_requires_hybrid_sum(self):
+        c = dict(self.config, shared_input_layer=False, shared_output_layer=False,
+                 aggregation='mean')
+        plain = AveragingJetNeqModel(c, 4)  # forward already averages members
+        with self.assertRaisesRegex(ValueError, 'hybrid'):
+            run.logits(plain, self.x)
 
     def test_validation_selection_and_strict_reload(self):
         c = run.config(Namespace(mnist=False, members=4, epochs=3, member_bits=2,
@@ -161,6 +219,31 @@ class DataTests(unittest.TestCase):
         self.assertEqual(len(np.unique(np.concatenate([d[2] for d in (train, val, test)]))),
                          32768+8192+166000)
         torch.testing.assert_close(train[0].mean(0), torch.zeros(16), atol=1e-6, rtol=0)
+
+    def test_compact_training_prefix_stays_inside_v3_training_role(self):
+        import study
+        n = 830000  # OpenML 42468 has no duplicate vectors, so positions equal row IDs
+        x = np.zeros((n, 16), dtype='float32')
+        x[:, 0] = np.arange(n) % 7  # nonzero variance for the scaler
+        train, _, _ = run.split_jets(x, np.arange(n) % 5, np.arange(n), run.V3_TRAIN_ROWS)
+        np.testing.assert_array_equal(train[2], study.indices()['train'])
+
+    def test_cli_refuses_v3_held_out_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for limit in ('0', str(run.V3_TRAIN_ROWS + 1)):
+                result = subprocess.run([sys.executable, run.__file__, str(Path(tmp)/limit),
+                                         '--limit', limit], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--allow-v3-rows', result.stderr)
+                self.assertFalse((Path(tmp)/limit).exists())
+
+    def test_library_must_come_from_this_checkout(self):
+        import logicnets
+        from unittest.mock import patch
+        run.check_sources()  # the suite runs with PYTHONPATH=src
+        with patch.object(logicnets, '__file__', '/elsewhere/src/logicnets/__init__.py'):
+            with self.assertRaisesRegex(ImportError, 'PYTHONPATH'):
+                run.check_sources()
 
     def test_mnist(self):
         train, val, test = run.split_mnist(0)

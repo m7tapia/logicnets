@@ -338,6 +338,7 @@ def main():
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args()
+    baseline.check_sources()
     torch.set_num_threads(4)
     torch.use_deterministic_algorithms(True)
     root = args.root

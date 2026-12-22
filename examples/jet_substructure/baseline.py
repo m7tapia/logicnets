@@ -27,6 +27,9 @@ from members import tie_split_accuracy
 HERE = Path(__file__).parent
 DATA = Path('runs/jets.arff')
 MD5 = 'b0cade1d843feb6199c746918453c378'
+# Positions past this prefix of the legacy training permutation are the jsc-v3
+# checkpoint, pruning, exploration and reserved rows (see study.indices).
+V3_TRAIN_ROWS = 524288
 
 
 def read_jets(path, rows=None):
@@ -130,7 +133,11 @@ def build(c):
 
 
 def logits(model, x):
-    scores = model(x)  # hybrid forward sums AFTER the common output quantizer
+    # Only the hybrid forward sums member scores after the common output quantizer.
+    # Other layouts already return a mean, so dividing again would scale logits by 1/N twice.
+    if not (model.shared_input_layer and model.shared_output_layer):
+        raise ValueError('Aggregation is defined for hybrid ensembles only')
+    scores = model(x)
     if model.model_config['aggregation'] == 'mean':
         return scores / model.num_models
     return scores
@@ -223,6 +230,17 @@ def restore(out, c, val):
     return model, checkpoint['epoch'], metrics
 
 
+def check_sources():
+    """Recorded commits describe this checkout, so the library must be imported from it too."""
+    import logicnets
+
+    root = HERE.parents[1].resolve()
+    used = Path(logicnets.__file__).resolve()
+    if root / 'src' not in used.parents:
+        raise ImportError(f'logicnets imported from {used}, not {root}/src. Set PYTHONPATH=src:... '
+                          'or reinstall with pip install -e . from this checkout.')
+
+
 def git(*args):
     return subprocess.check_output(['git', *args], text=True).strip()
 
@@ -243,9 +261,16 @@ def main():
     parser.add_argument('--limit', type=int, default=32768, help='training rows, 0 for all')
     parser.add_argument('--test', action='store_true', help='score frozen best validation model')
     parser.add_argument('--replay', action='store_true', help='verify an existing run')
+    parser.add_argument('--allow-v3-rows', action='store_true',
+                        help='permit a new JSC run to train on jsc-v3 held-out roles (historical full-pool runs only)')
     args = parser.parse_args()
+    if (not args.replay and not args.mnist and not args.allow_v3_rows
+            and not 0 < args.limit <= V3_TRAIN_ROWS):
+        parser.error(f'--limit must be 1..{V3_TRAIN_ROWS}: larger prefixes, and 0, train on jsc-v3 '
+                     'checkpoint, pruning, exploration and reserved rows. Pass --allow-v3-rows to override.')
     if args.mnist and args.members != 4:
         parser.error('Only MNIST size 4 is configured')
+    check_sources()
     torch.set_num_threads(4)
     torch.use_deterministic_algorithms(True)
     out = args.out
