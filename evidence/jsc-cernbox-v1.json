@@ -1,26 +1,7 @@
 {
   "dataset": "CERNBox jvFd5MoWhGs1l5v t_allpar_new",
-  "sha256": "a589f4dc6efd708a75ba423c41154cd085ac6de507c4aedade661de5e53ad78d",
-  "protocol": "jsc-cernbox-v1",
   "encoding": "zero-based t_allpar_new rows, ordered little-endian int64",
-  "splits": {
-    "train": {
-      "n": 625604,
-      "sha256": "81cdcf805baebc37664b1947f4214ba3f5c23f923852d749e9b1cd99de8ef21f"
-    },
-    "checkpoint": {
-      "n": 32768,
-      "sha256": "10fea648723ee3e3d3b1b170c108a90b2ba4c532c993fe25af0bfaa1519b5d5c"
-    },
-    "pruning": {
-      "n": 32768,
-      "sha256": "d0e6a6123094a69f1d92107aae4882f85252aeb2b29d3d16c2393c91d3651136"
-    },
-    "explore": {
-      "n": 32768,
-      "sha256": "c4a33729dcde56fc140e696057b3ad24e54d0feba25135c845b75966c39bc200"
-    }
-  },
+  "protocol": "jsc-cernbox-v1",
   "reserved": {
     "final_test": {
       "n": 197362,
@@ -29,6 +10,25 @@
     "reserve": {
       "n": 65536,
       "sha256": "1fc44d1c3db9cdad37832a47d0b87edddab2329a06bf90a68ada07c8d41e285c"
+    }
+  },
+  "sha256": "a589f4dc6efd708a75ba423c41154cd085ac6de507c4aedade661de5e53ad78d",
+  "splits": {
+    "checkpoint": {
+      "n": 32768,
+      "sha256": "10fea648723ee3e3d3b1b170c108a90b2ba4c532c993fe25af0bfaa1519b5d5c"
+    },
+    "explore": {
+      "n": 32768,
+      "sha256": "c4a33729dcde56fc140e696057b3ad24e54d0feba25135c845b75966c39bc200"
+    },
+    "pruning": {
+      "n": 32768,
+      "sha256": "d0e6a6123094a69f1d92107aae4882f85252aeb2b29d3d16c2393c91d3651136"
+    },
+    "train": {
+      "n": 625604,
+      "sha256": "81cdcf805baebc37664b1947f4214ba3f5c23f923852d749e9b1cd99de8ef21f"
     }
   }
 }
