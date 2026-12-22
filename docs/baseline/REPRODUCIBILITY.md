@@ -46,9 +46,8 @@ and library build, runs are byte-identical (verified). Changing the thread
 count changes results (verified). Other machines, BLAS builds or GPUs give
 statistically similar but not identical runs (not tested).
 
-**Clean tree.** `run.json` records `commit` and `dirty`. The untracked
-`output/` folder currently makes every run dirty. Commit, ignore or move it
-before formal runs.
+**Clean tree.** `run.json` records `commit` and `dirty`. Formal runs must show
+`dirty: false`. Local proposal drafts in `output/` are git-ignored for this reason.
 
 ## 2. Dataset
 
