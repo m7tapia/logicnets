@@ -1,0 +1,50 @@
+# Exact environment used for every check in docs/baseline (2026-12-21).
+# Machine: Apple M4 Pro, macOS 26.6.2, arm64, CPU only, 4 intra-op threads.
+# Interpreter: CPython 3.10.20 managed by uv 0.11.24.
+#
+# Install order matters (see REPRODUCIBILITY.md section 1):
+#   1. everything below except brevitas and logicnets
+#   2. brevitas from git, --no-deps --no-build-isolation:
+#      brevitas @ git+https://github.com/Xilinx/brevitas.git@67be9b58c1c63d3923cac430ade2552d0db67ba5
+#      (reports itself as Brevitas 0.2.0a0; the same commit is pinned in docker/Dockerfile.gpu)
+#   3. this checkout, editable, --no-deps:  pip install --no-deps -e .
+#
+# torch 1.13.1 has no native macOS arm64 wheel tag in some indexes; the tested
+# wheel's _C library is arm64 even though `uv pip check` reports an x86_64 tag.
+certifi==2026.11.20
+charset-normalizer==3.5.3
+cloudpickle==3.1.3
+docrep==0.3.2
+filelock==4.1.0
+fsspec==2026.9.0
+h5py==3.16.0
+HeapDict==1.0.1
+idna==3.22
+Jinja2==3.1.6
+joblib==1.6.0
+MarkupSafe==3.0.4
+mpmath==1.3.0
+networkx==3.4.2
+ninja==1.13.2
+numpy==1.26.4
+packaging==26.4
+pandas==2.3.3
+pillow==12.3.0
+POT==0.9.5
+python-dateutil==3.0.0
+pytz==2026.6
+PyYAML==6.0.2
+requests==2.34.2
+scikit-learn==1.7.2
+scipy==1.15.3
+setuptools==80.10.2
+six==1.17.0
+sympy==1.14.0
+threadpoolctl==3.8.0
+torch==1.13.1
+torchvision==0.14.1
+tqdm==4.70.1
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0
+wheel==0.48.0
