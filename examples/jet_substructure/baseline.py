@@ -6,6 +6,7 @@ import json
 import platform
 import random
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -30,6 +31,10 @@ MD5 = 'b0cade1d843feb6199c746918453c378'
 # Positions past this prefix of the legacy training permutation are the jsc-v3
 # checkpoint, pruning, exploration and reserved rows (see study.indices).
 V3_TRAIN_ROWS = 524288
+# Original LogicNets JSC file, linked from this example's README (CERNBox share jvFd5MoWhGs1l5v).
+CERNBOX = Path('runs/jsc_cernbox.h5')
+CERNBOX_SHA256 = 'a589f4dc6efd708a75ba423c41154cd085ac6de507c4aedade661de5e53ad78d'
+CERNBOX_ROWS = 986806
 
 
 def read_jets(path, rows=None):
@@ -71,6 +76,41 @@ def read_jets(path, rows=None):
         order = np.argsort(np.argsort(rows))
         return x.values[order], y[order], rows
     return x.values[keep], y[keep], np.flatnonzero(keep)
+
+
+def read_cernbox(path, rows):
+    """Features and labels of the requested t_allpar_new rows, in the order given.
+
+    Only the 16 configured features and five one-hot labels of the requested rows are
+    returned; HDF5 decompresses whole 482-row chunks, so neighbouring rows are read from
+    disk and discarded.
+    """
+    import h5py
+
+    if hashlib.sha256(path.read_bytes()).hexdigest() != CERNBOX_SHA256:
+        raise ValueError('Expected the CERNBox jvFd5MoWhGs1l5v HDF5 file')
+    schema = yaml.safe_load((HERE / 'config/yaml_IP_OP_config.yml').read_text())
+    features, labels = schema['Inputs'], schema['Labels']
+    rows = np.asarray(rows)
+    order = np.argsort(rows, kind='stable')
+    ordered = rows[order]
+    if (not len(rows) or rows.dtype.kind not in 'iu' or ordered[0] < 0
+            or ordered[-1] >= CERNBOX_ROWS or (np.diff(ordered) == 0).any()):
+        raise ValueError('Invalid or duplicate row ID')
+    with h5py.File(path, 'r') as f:
+        table = f['t_allpar_new']
+        if table.shape != (CERNBOX_ROWS,):
+            raise ValueError(table.shape)
+        table = table.fields(features + labels)[ordered]
+    x = np.stack([table[n] for n in features], 1).astype('float32')
+    onehot = np.stack([table[n] for n in labels], 1)
+    if not (np.isfinite(x).all() and np.isin(onehot, (0, 1)).all() and (onehot.sum(1) == 1).all()):
+        raise ValueError('Bad features or labels')
+    if pd.DataFrame(x).duplicated().any():
+        raise ValueError('Unexpected duplicate vectors')
+    out_x, out_y = np.empty_like(x), np.empty(len(rows), dtype='int64')
+    out_x[order], out_y[order] = x, onehot.argmax(1)
+    return out_x, out_y, rows
 
 
 def split_jets(x, y, ids, limit, valid=8192):
@@ -194,6 +234,7 @@ def fit(c, train, val, out):
     for epoch in range(1, c['epochs'] + 1):
         model.train()
         total = 0.
+        lr_start = optimizer.param_groups[0]['lr']
         order = torch.randperm(len(x), generator=generator)
         for i in order.split(size):
             optimizer.zero_grad(set_to_none=True)
@@ -206,7 +247,8 @@ def fit(c, train, val, out):
             total += loss.item()*len(i)
         metrics, _ = evaluate(model, val)
         row = dict(epoch=epoch, train_loss=total/len(y), validation=metrics,
-                   seconds=time.monotonic()-start)
+                   seconds=time.monotonic()-start, lr_start=lr_start,
+                   lr_end=optimizer.param_groups[0]['lr'])
         if generator is not None:
             row['permutation_sha256'] = hashlib.sha256(order.numpy().tobytes()).hexdigest()
         with (out/'epochs.jsonl').open('a') as f:
@@ -216,6 +258,9 @@ def fit(c, train, val, out):
             best = metrics[criterion]
             torch.save(dict(weights=model.state_dict(), epoch=epoch, config=json.dumps(c),
                             validation=json.dumps(metrics)), out/'best.pt')
+        # best-eNNNN.pt is the checkpoint a run of NNNN epochs would have selected.
+        if c.get('snapshot_every') and epoch % c['snapshot_every'] == 0:
+            shutil.copyfile(out/'best.pt', out/f'best-e{epoch:04d}.pt')
     return time.monotonic()-start
 
 

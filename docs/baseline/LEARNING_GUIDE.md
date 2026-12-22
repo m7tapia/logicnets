@@ -11,7 +11,10 @@ Setup for every exercise (see [REPRODUCIBILITY.md](REPRODUCIBILITY.md) §1):
 export PYTHONPATH=src:examples/jet_substructure:examples
 ```
 
-Several exercises use a finished smoke run. Create one once (about 10 s):
+Several exercises use a finished smoke run. Create one once (about 10 s). It uses
+the primary recipe (CERNBox, summed members, 3-bit member outputs), so it needs
+`runs/jsc_cernbox.h5` (REPRODUCIBILITY §2). With only the OpenML file, add
+`--dataset openml` to `prepare`.
 
 ```bash
 R=runs/learn && python examples/jet_substructure/study.py prepare --root $R && for s in train select explore; do python examples/jet_substructure/study.py $s --root $R --members 4 --seed 1101 --smoke; done
@@ -23,21 +26,27 @@ R=runs/learn && python examples/jet_substructure/study.py prepare --root $R && f
 
 ## 1. How the dataset flows through the system
 
-**Read:** `baseline.read_jets` (`examples/jet_substructure/baseline.py:35`),
-`study.indices` (`study.py:34`), `study.active_rows` (`study.py:85`),
-`study.partitions` (`study.py:92`), the batch loop in `baseline.fit`
-(`baseline.py:168`).
+**Read:** `baseline.read_jets` (`examples/jet_substructure/baseline.py:40`),
+`study.indices` (`study.py:66`), `study.active_rows` (`study.py:160`),
+`study.partitions` (`study.py:167`), the batch loop in `baseline.fit`
+(`baseline.py:208`).
 
 1. **Raw file to arrays.** `read_jets` checks the file's MD5, reads the ARFF
    header, and checks that the attribute names equal the 16 features in
    `config/yaml_IP_OP_config.yml` plus `class`. Features become float32, and labels
    g/q/w/z/t become integers 0–4. With `rows=`, pandas' `skiprows` callback skips
-   every other line, so held-out rows are never parsed.
-2. **Row IDs, not data, define the roles.** `indices()` reproduces two old
+   every other line, so held-out rows are never parsed. The CERNBox file has its
+   own reader, `read_cernbox` (`baseline.py:81`), which checks the SHA-256 and
+   returns only the requested HDF5 rows, in the order requested.
+2. **Row IDs, not data, define the roles.** For OpenML, `indices()` reproduces two old
    `train_test_split` calls on `np.arange(830000)`, giving 20% pilot test (seed 42)
    and 8,192 pilot validation (seed 43). It then cuts the remaining permutation
    into train, checkpoint, pruning and explore. These are integers, so they can
    be hashed and committed (`evidence/jsc-v3.json`) without touching the data.
+   `indices('cernbox')` (via `cernbox_roles`, `study.py:56`) keeps the authors'
+   seed-42 20% test split as the final test and cuts the remaining pool, permuted
+   with seed 43, into checkpoint, pruning, explore, reserve and train
+   (`evidence/jsc-cernbox-v1.json`).
 3. **Scaling.** `partitions(active, role)` parses `train ∪ role`, fits
    `StandardScaler` on the training rows only, and applies it to both. If the
    scaler saw checkpoint rows, information about them would leak into the inputs.
@@ -168,7 +177,7 @@ summed code, and how many bits does the adder need? Compare with `calculate_bits
 
 **Read:** `AveragingJetNeqModel.__init__` (`ensemble.py:34`), `hybrid_outputs`
 (`ensemble.py:126`), `pytorch_forward` (`ensemble.py:134`), `baseline.build`
-(`baseline.py:125`), `baseline.logits` (`baseline.py:135`).
+(`baseline.py:165`), `baseline.logits` (`baseline.py:175`).
 
 `self.ensemble` is a `ModuleList` of
 `[input routing layer, member 0, …, member N−1, output layer]`. `hybrid_outputs`:
@@ -179,7 +188,8 @@ summed code, and how many bits does the adder need? Compare with `calculate_bits
    quantizer return `[B, 5·N]`, reshaped to `[B, N, 5]`.
 
 `pytorch_forward` **sums** over members. `baseline.logits` divides by N when
-`aggregation == 'mean'`, as the paper's text describes and the study uses.
+`aggregation == 'mean'`, as the paper's text describes. The primary recipe keeps
+the sum, as the archived code does (`study.PRIMARY_RECIPE`); mean is an ablation.
 There is **one** model, **one** loss and **one** optimizer. Members are not trained
 separately; each member's gradient depends on the others through the softmax of
 the combined output.
@@ -206,7 +216,7 @@ output mask is not the identity.
 
 ## 5. How loss and backpropagation work
 
-**Read:** the inner loop of `baseline.fit` (`baseline.py:168`).
+**Read:** the inner loop of `baseline.fit` (`baseline.py:208`).
 
 Per batch:
 
@@ -250,8 +260,8 @@ does that make smoke accuracy uninformative?
 
 ## 6. How validation and checkpoint selection work
 
-**Read:** `baseline.evaluate` (`baseline.py:147`), the selection lines at the end of
-`fit`, `baseline.restore` (`baseline.py:222`), `study.train_run` (`study.py:124`),
+**Read:** `baseline.evaluate` (`baseline.py:187`), the selection lines at the end of
+`fit`, `baseline.restore` (`baseline.py:267`), `study.train_run` (`study.py:205`),
 `members.tie_split_accuracy` (`members.py:85`).
 
 After every epoch, `evaluate` switches to `model.eval()` (BN uses running
@@ -288,7 +298,7 @@ tie-split accuracy is 1/2. Check with `members.tie_split_accuracy`.
 ## 7. How inference and evaluation work
 
 **Read:** `members.member_outputs`, `subset_logits`, `slice_model`
-(`members.py:36–83`), `study.cached_members` (`study.py:180`), `study.measure`
+(`members.py:36–83`), `study.cached_members` (`study.py:262`), `study.measure`
 (`:150`), `members.selections` (`members.py:98`), `study.compare_primary` (`:250`),
 `study.analyze` (`:280`), `check_luts.py`, `evidence/verify_smoke.py`.
 

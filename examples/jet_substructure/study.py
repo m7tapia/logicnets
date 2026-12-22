@@ -1,4 +1,9 @@
-"""Prospective OpenML JSC protocol. No final-test evaluation in this program."""
+"""Prospective JSC protocol. No final-test evaluation in this program.
+
+`prepare` fixes one dataset and one training recipe for a root. Every later stage
+reads both back from that root, so runs with different data or recipes cannot share
+a directory, overwrite each other or reuse each other's caches.
+"""
 import argparse
 import hashlib
 import json
@@ -21,18 +26,51 @@ import baseline
 from members import member_outputs, selections, slice_model, subset_logits, tie_split_accuracy
 
 SEEDS = (1101, 1102, 1103)
-PRIMARY = {4: 2, 8: 4, 16: 4}
+PRIMARY = {1: 1, 4: 2, 8: 4, 16: 4}
 SIZES = tuple(PRIMARY)
 RANDOM_SEEDS = tuple(range(32))
-ROOT = Path('runs/jsc-v3')
+EVIDENCE = Path(__file__).resolve().parents[2]/'evidence'
+MANIFESTS = dict(openml='jsc-v3.json', cernbox='jsc-cernbox-v1.json')
+# Archived implementation (6eb97d51, 5a27e894): summed members, 3-bit member outputs and a
+# common 2-bit output quantizer. 'mean' and 2 remain available as ablations.
+PRIMARY_RECIPE = dict(dataset='cernbox', aggregation='sum', member_bits=3, epochs=100,
+                      snapshot_every=0, sizes=list(SIZES), seeds=list(SEEDS))
+# Every size is built from one YAML, so member i starts identically at every ensemble size.
+SOURCE_SIZE = 4
+# Positions in a RandomState(43) permutation of the 80% pool. 'reserve' is never read here:
+# it is held back as an independent check on the authors' (selection-exposed) test split.
+CERNBOX_ROLES = (('checkpoint', 32768), ('pruning', 32768), ('explore', 32768), ('reserve', 65536))
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def indices():
-    """Exclude both previously scored sets and keep the old compact prefix in training."""
+def cernbox_test_split():
+    """The archived preprocessing's 20% test split (seed 42). No duplicates exist, so
+    positions are HDF5 rows and the test rows equal the authors' 197,362-row test set."""
+    pool, test = train_test_split(np.arange(baseline.CERNBOX_ROWS), test_size=.2, random_state=42)
+    return pool, test
+
+
+def cernbox_roles():
+    pool, test = cernbox_test_split()
+    order = pool[np.random.RandomState(43).permutation(len(pool))]
+    roles, start = {}, 0
+    for name, n in CERNBOX_ROLES:
+        roles[name] = order[start:start + n]
+        start += n
+    return dict(train=order[start:], **roles), test
+
+
+def indices(dataset='openml'):
+    """Development roles. Final test and reserve rows are never returned."""
+    if dataset == 'cernbox':
+        roles, _ = cernbox_roles()
+        return {k: roles[k] for k in ('train', 'checkpoint', 'pruning', 'explore')}
+    if dataset != 'openml':
+        raise ValueError('Unknown dataset')
+    # Exclude both previously scored sets and keep the old compact prefix in training.
     pool, _ = train_test_split(np.arange(830000), test_size=.2, random_state=42)
     dev, _ = train_test_split(pool, test_size=8192, random_state=43)
     # Only the existing development prefix is in scope. Leave the reserved tail out.
@@ -40,39 +78,76 @@ def indices():
     return dict(train=train, checkpoint=checkpoint, pruning=pruning, explore=explore)
 
 
-def manifest(splits):
-    return dict(dataset='OpenML 42468 v1', md5=baseline.MD5, protocol='jsc-v3',
-                encoding='zero-based ARFF data rows, ordered little-endian int64',
-                splits={k: dict(n=len(a), sha256=digest(a.astype('<i8').tobytes()))
-                        for k, a in splits.items()})
+def role_hashes(splits):
+    return {k: dict(n=len(a), sha256=digest(np.asarray(a).astype('<i8').tobytes()))
+            for k, a in splits.items()}
 
 
-def configuration(n, seed, smoke=False):
-    if n not in SIZES or seed not in SEEDS:
+def manifest(splits, dataset='openml'):
+    if dataset == 'openml':
+        return dict(dataset='OpenML 42468 v1', md5=baseline.MD5, protocol='jsc-v3',
+                    encoding='zero-based ARFF data rows, ordered little-endian int64',
+                    splits=role_hashes(splits))
+    roles, test = cernbox_roles()
+    return dict(dataset='CERNBox jvFd5MoWhGs1l5v t_allpar_new', sha256=baseline.CERNBOX_SHA256,
+                protocol='jsc-cernbox-v1',
+                encoding='zero-based t_allpar_new rows, ordered little-endian int64',
+                splits=role_hashes(splits),
+                reserved=role_hashes(dict(final_test=test, reserve=roles['reserve'])))
+
+
+def check_recipe(recipe):
+    r = dict(recipe)
+    if set(r) != set(PRIMARY_RECIPE):
+        raise ValueError(f'Recipe keys must be {sorted(PRIMARY_RECIPE)}')
+    sizes, seeds = list(r['sizes']), list(r['seeds'])
+    if (r['dataset'] not in MANIFESTS or r['aggregation'] not in ('mean', 'sum')
+            or r['member_bits'] not in (2, 3) or not isinstance(r['epochs'], int) or r['epochs'] < 1
+            or not isinstance(r['snapshot_every'], int) or r['snapshot_every'] < 0
+            or not sizes or not set(sizes) <= set(SIZES) or sizes != sorted(set(sizes))
+            or not seeds or len(set(seeds)) != len(seeds)
+            or not all(isinstance(s, int) and s > 0 for s in seeds)):
+        raise ValueError(f'Invalid recipe {r}')
+    return dict(r, sizes=sizes, seeds=seeds)
+
+
+def configuration(n, seed, smoke=False, recipe=None):
+    r = check_recipe(PRIMARY_RECIPE if recipe is None else recipe)
+    if n not in r['sizes'] or seed not in r['seeds']:
         raise ValueError('Unplanned size or seed')
-    c = baseline.config(argparse.Namespace(mnist=False, members=n, seed=seed, member_bits=2,
-                                           epochs=20 if smoke else 100, aggregation='mean',
-                                           limit=2048 if smoke else 524288))
-    c.update(protocol='jsc-v3', family='NeuraLUT-XS', shuffle_seed=seed+10000, smoke=smoke,
+    train = len(indices(r['dataset'])['train'])
+    c = baseline.config(argparse.Namespace(mnist=False, members=SOURCE_SIZE, seed=seed,
+                                           member_bits=r['member_bits'],
+                                           epochs=20 if smoke else r['epochs'],
+                                           aggregation=r['aggregation'],
+                                           limit=2048 if smoke else train))
+    snapshots = (10 if smoke else r['snapshot_every']) if r['snapshot_every'] else 0
+    c.update(ensemble_size=n, dataset=r['dataset'], protocol=manifest({}, r['dataset'])['protocol'],
+             family='NeuraLUT-XS', shuffle_seed=seed+10000, smoke=smoke, snapshot_every=snapshots,
              accuracy_rule='tie_split', primary_retained=PRIMARY[n])
     return c
 
 
-def prepare(root):
-    splits = indices()
-    reference = Path(__file__).resolve().parents[2]/'evidence/jsc-v3.json'
-    if json.loads(reference.read_text()) != manifest(splits):
+def prepare(root, recipe=None):
+    r = check_recipe(PRIMARY_RECIPE if recipe is None else recipe)
+    splits = indices(r['dataset'])
+    if json.loads((EVIDENCE/MANIFESTS[r['dataset']]).read_text()) != manifest(splits, r['dataset']):
         raise ValueError('Development IDs differ from the committed protocol')
-    plan = [configuration(n, s) for s in SEEDS for n in SIZES]
+    plan = [configuration(n, s, recipe=r) for s in r['seeds'] for n in r['sizes']]
     root.mkdir(parents=True, exist_ok=False)
     np.savez_compressed(root/'indices.npz', **splits)
-    baseline.dump(root/'manifest.json', manifest(splits))
+    baseline.dump(root/'manifest.json', manifest(splits, r['dataset']))
+    baseline.dump(root/'recipe.json', r)
     baseline.dump(root/'plan.json', plan)
 
 
-def load_indices(root):
-    expected = indices()
-    if json.loads((root/'manifest.json').read_text()) != manifest(expected):
+def load_recipe(root):
+    return check_recipe(json.loads((root/'recipe.json').read_text()))
+
+
+def load_indices(root, dataset='openml'):
+    expected = indices(dataset)
+    if json.loads((root/'manifest.json').read_text()) != manifest(expected, dataset):
         raise ValueError('Manifest mismatch')
     with np.load(root/'indices.npz', allow_pickle=False) as saved:
         if set(saved.files) != set(expected) or any(
@@ -89,12 +164,18 @@ def active_rows(splits, smoke):
     return {key: splits[key] for key in ('train', 'checkpoint', 'pruning', 'explore')}
 
 
-def partitions(active, role):
+def partitions(active, role, dataset='openml'):
     """Fit only on training rows and parse one other role, preserving ID order."""
     if role not in ('checkpoint', 'pruning', 'explore'):
         raise ValueError('Unknown study role')
     requested = np.concatenate((active['train'], active[role]))
-    x, y, ids = baseline.read_jets(baseline.DATA, rows=requested)
+    if dataset == 'cernbox':
+        roles, test = cernbox_roles()
+        if np.isin(requested, np.concatenate((test, roles['reserve']))).any():
+            raise ValueError('Final test or reserve rows requested')
+        x, y, ids = baseline.read_cernbox(baseline.CERNBOX, rows=requested)
+    else:
+        x, y, ids = baseline.read_jets(baseline.DATA, rows=requested)
     if not np.array_equal(ids, requested):
         raise ValueError('Rows changed')
     n = len(active['train'])
@@ -127,8 +208,8 @@ def train_run(out, c, splits, train, checkpoint):
             np.array_equal(checkpoint[2], active['checkpoint'])):
         raise ValueError('Unexpected training or checkpoint rows')
     out.mkdir(exist_ok=False)
-    record = dict(**provenance(), config=c, data=manifest(splits), status='running',
-                  active_rows=manifest(active)['splits'],
+    record = dict(**provenance(), config=c, data=manifest(splits, c['dataset']), status='running',
+                  active_rows=role_hashes(active),
                   selection='first maximum checkpoint tie-split accuracy', scaler='StandardScaler on train only')
     baseline.dump(out/'run.json', record)
     cpu = time.process_time()
@@ -169,8 +250,9 @@ def measure(logits, codes, y):
 def checked_run(out, c, splits):
     record = json.loads((out/'run.json').read_text())
     active = active_rows(splits, c['smoke'])
-    if (record['status'] != 'complete' or record['config'] != c or record['data'] != manifest(splits)
-            or record['active_rows'] != manifest(active)['splits']
+    if (record['status'] != 'complete' or record['config'] != c
+            or record['data'] != manifest(splits, c['dataset'])
+            or record['active_rows'] != role_hashes(active)
             or record['sha256'] != digest((out/'best.pt').read_bytes())):
         raise ValueError('Model, checkpoint or data protocol mismatch')
     return record
@@ -196,7 +278,7 @@ def cached_members(out, record, active, role):
             if str(saved['checksum']) != cache_digest(scores, labels, scale):
                 raise ValueError('Corrupt member cache')
     else:
-        x, labels, ids = partitions(active, role)
+        x, labels, ids = partitions(active, role, c['dataset'])
         if not np.array_equal(ids, rows):
             raise ValueError('Unexpected cache rows')
         state = torch.load(out/'best.pt', map_location='cpu', weights_only=True)
@@ -333,27 +415,42 @@ def analyze(out, c, splits, role):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('stage', choices=['prepare', 'train', 'select', 'explore'])
+    parser.add_argument('--root', type=Path, required=True,
+                        help='One directory per dataset and recipe, e.g. runs/cernbox-sum3-e100')
     parser.add_argument('--members', type=int, choices=SIZES)
-    parser.add_argument('--seed', type=int, choices=SEEDS)
+    parser.add_argument('--seed', type=int)
     parser.add_argument('--smoke', action='store_true')
-    parser.add_argument('--root', type=Path, default=ROOT)
+    recipe = parser.add_argument_group('recipe (prepare only; later stages read ROOT/recipe.json)')
+    recipe.add_argument('--dataset', choices=sorted(MANIFESTS))
+    recipe.add_argument('--aggregation', choices=['sum', 'mean'])
+    recipe.add_argument('--member-bits', type=int, choices=[2, 3])
+    recipe.add_argument('--epochs', type=int)
+    recipe.add_argument('--snapshot-every', type=int)
+    recipe.add_argument('--sizes', type=int, nargs='+', choices=SIZES)
+    recipe.add_argument('--seeds', type=int, nargs='+')
     args = parser.parse_args()
+    given = {k: getattr(args, k) for k in PRIMARY_RECIPE if getattr(args, k) is not None}
+    if given and args.stage != 'prepare':
+        parser.error('Recipe options are fixed at prepare time')
     baseline.check_sources()
     torch.set_num_threads(4)
     torch.use_deterministic_algorithms(True)
     root = args.root
     if args.stage == 'prepare':
-        prepare(root)
+        prepare(root, dict(PRIMARY_RECIPE, **given))
         return
     if args.members is None or args.seed is None:
         parser.error('Specify one --members and --seed pair')
-    c = configuration(args.members, args.seed, args.smoke)
-    if configuration(args.members, args.seed) not in json.loads((root/'plan.json').read_text()):
+    if not (root/'recipe.json').exists():
+        parser.error(f'{root} has no recipe.json; prepare it with this version of study.py')
+    r = load_recipe(root)
+    c = configuration(args.members, args.seed, args.smoke, r)
+    if configuration(args.members, args.seed, recipe=r) not in json.loads((root/'plan.json').read_text()):
         parser.error('Current recipe disagrees with the prepared plan')
-    splits = load_indices(root)
+    splits = load_indices(root, r['dataset'])
     out = root / (('smoke-' if args.smoke else '') + f'xs{args.members}-{args.seed}')
     if args.stage == 'train':
-        data = partitions(active_rows(splits, args.smoke), 'checkpoint')
+        data = partitions(active_rows(splits, args.smoke), 'checkpoint', r['dataset'])
         train_run(out, c, splits, *data)
     else:
         analyze(out, c, splits, 'pruning' if args.stage == 'select' else 'explore')

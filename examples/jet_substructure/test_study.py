@@ -10,8 +10,13 @@ import numpy as np
 import torch
 import yaml
 
+import baseline
 import study
-from members import selections, tie_split_accuracy
+from members import member_outputs, selections, tie_split_accuracy
+
+# The jsc-v3 study as it ran before recipes existed: OpenML, mean, 2-bit members.
+V3 = dict(study.PRIMARY_RECIPE, dataset='openml', aggregation='mean', member_bits=2, sizes=[4, 8, 16])
+PRIMARY = study.PRIMARY_RECIPE
 
 
 class ProtocolTests(unittest.TestCase):
@@ -32,9 +37,10 @@ class ProtocolTests(unittest.TestCase):
     def test_prepare_and_tamper(self):
         with tempfile.TemporaryDirectory() as d, patch.object(study.baseline, 'read_jets') as reader:
             root = Path(d)/'new'
-            study.prepare(root)
+            study.prepare(root, V3)
             reader.assert_not_called()
             self.assertEqual(len(json.loads((root/'plan.json').read_text())), 9)
+            self.assertEqual(study.load_recipe(root), V3)
             splits = study.load_indices(root)
             splits['pruning'][0] = splits['explore'][0]
             np.savez(root/'indices.npz', **splits)
@@ -70,20 +76,115 @@ class ProtocolTests(unittest.TestCase):
                     study.train_run(None, study.configuration(4, 1101), roles, train, prune)
 
     def test_matched_cost_and_config(self):
-        self.assertEqual(study.PRIMARY, {4: 2, 8: 4, 16: 4})
-        for seed in study.SEEDS:
-            plans = []
-            for n in study.SIZES:
-                c = study.configuration(n, seed)
-                self.assertEqual(study.costs(c, c['limit']), dict(
-                    train_examples=52428800, updates=51200, member_examples=n*52428800))
-                self.assertEqual(c.pop('ensemble_size'), n)
-                self.assertEqual(c.pop('primary_retained'), study.PRIMARY[n])
-                c.pop('source')
-                plans.append(c)
-            self.assertTrue(all(c == plans[0] for c in plans))
+        self.assertEqual(study.PRIMARY, {1: 1, 4: 2, 8: 4, 16: 4})
+        for recipe, rows, updates in ((V3, 524288, 51200), (PRIMARY, 625604, 61100)):
+            for seed in study.SEEDS:
+                plans = []
+                for n in recipe['sizes']:
+                    c = study.configuration(n, seed, recipe=recipe)
+                    self.assertEqual(study.costs(c, c['limit']), dict(
+                        train_examples=rows*100, updates=updates, member_examples=n*rows*100))
+                    self.assertEqual(c.pop('ensemble_size'), n)
+                    self.assertEqual(c.pop('primary_retained'), study.PRIMARY[n])
+                    plans.append(c)
+                self.assertTrue(all(c == plans[0] for c in plans))
         with self.assertRaises(ValueError):
             study.configuration(4, 8766)
+        with self.assertRaises(ValueError):
+            study.configuration(1, 1101, recipe=V3)
+
+    def test_primary_recipe(self):
+        c = study.configuration(4, 1101)
+        self.assertEqual((c['dataset'], c['aggregation'], c['shared_output_bitwidth'], c['output_bitwidth'],
+                          c['input_bitwidth'], c['hidden_layers'], c['epochs']),
+                         ('cernbox', 'sum', 3, 2, 2, [64], 100))
+        for bad in (dict(dataset='mnist'), dict(aggregation='max'), dict(member_bits=4), dict(epochs=0),
+                    dict(sizes=[2]), dict(sizes=[8, 4]), dict(seeds=[1101, 1101]), dict(snapshot_every=-1),
+                    dict(extra=1)):
+            with self.assertRaises(ValueError, msg=bad):
+                study.check_recipe(dict(PRIMARY, **bad))
+
+    def test_member_precision_and_aggregation(self):
+        """Training, inference and subset scores agree for both recipes."""
+        x = torch.randn(256, 16)
+        for agg, bits in (('sum', 3), ('mean', 2)):
+            model = baseline.build(study.configuration(4, 1101, recipe=dict(
+                PRIMARY, aggregation=agg, member_bits=bits))).eval()
+            quant = model.ensemble[1].module_list[-1].output_quant
+            self.assertEqual(int(quant.get_scale_factor_bits()[1]), bits)
+            self.assertEqual(int(model.output_quant_layer.output_quant.get_scale_factor_bits()[1]), 2)
+            scores = member_outputs(model, x)
+            total = scores.sum(1)
+            torch.testing.assert_close(model(x), total, rtol=0, atol=0)
+            expected = total if agg == 'sum' else total / 4
+            torch.testing.assert_close(baseline.logits(model, x), expected, rtol=0, atol=0)
+
+    def test_sizes_share_member_initialization(self):
+        models = {n: baseline.build(study.configuration(n, 1101)) for n in study.SIZES}
+        for n, model in models.items():
+            for i in range(min(n, 4)):
+                for a, b in zip(model.ensemble[i+1].state_dict().values(),
+                                models[4].ensemble[i+1].state_dict().values()):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    def test_cernbox_roles_exclude_final_test_and_reserve(self):
+        from sklearn.model_selection import train_test_split
+        roles, test = study.cernbox_roles()
+        _, expected = train_test_split(np.arange(986806), test_size=.2, random_state=42)
+        np.testing.assert_array_equal(test, expected)
+        self.assertEqual(len(test), 197362)
+        self.assertEqual({k: len(v) for k, v in roles.items()},
+                         dict(train=625604, checkpoint=32768, pruning=32768, explore=32768, reserve=65536))
+        combined = np.concatenate([*roles.values(), test])
+        self.assertEqual(len(np.unique(combined)), 986806)
+        splits = study.indices('cernbox')
+        self.assertEqual(list(splits), ['train', 'checkpoint', 'pruning', 'explore'])
+        reference = Path(__file__).resolve().parents[2]/'evidence/jsc-cernbox-v1.json'
+        self.assertEqual(study.manifest(splits, 'cernbox'), json.loads(reference.read_text()))
+        for leaked in (test[:1], roles['reserve'][:1]):
+            bad = dict(splits, pruning=np.r_[splits['pruning'][:3], leaked])
+            with patch.object(study.baseline, 'read_cernbox', side_effect=AssertionError('read')):
+                with self.assertRaisesRegex(ValueError, 'Final test or reserve'):
+                    study.partitions(bad, 'pruning', 'cernbox')
+
+    @unittest.skipUnless(study.baseline.CERNBOX.exists(), 'CERNBox file not downloaded')
+    def test_cernbox_reader(self):
+        rows = study.indices('cernbox')['checkpoint'][:50]
+        x, y, ids = study.baseline.read_cernbox(study.baseline.CERNBOX, rows)
+        np.testing.assert_array_equal(ids, rows)
+        self.assertEqual((x.shape, x.dtype, y.dtype), ((50, 16), np.float32, np.int64))
+        x2, y2, _ = study.baseline.read_cernbox(study.baseline.CERNBOX, rows[::-1])
+        np.testing.assert_array_equal(x2, x[::-1])
+        np.testing.assert_array_equal(y2, y[::-1])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            study.baseline.read_cernbox(study.baseline.CERNBOX, np.r_[rows, rows[:1]])
+
+    def test_cernbox_reader_rejects_other_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'other.h5'
+            path.write_bytes(b'not the file')
+            with self.assertRaisesRegex(ValueError, 'CERNBox'):
+                study.baseline.read_cernbox(path, np.arange(3))
+
+    def test_budget_snapshots_match_shorter_runs(self):
+        data = torch.randn(48, 16), torch.arange(48) % 5, None
+        c = dict(study.configuration(4, 1101), batch_size=16)
+        with tempfile.TemporaryDirectory() as d:
+            long, short = Path(d)/'long', Path(d)/'short'
+            long.mkdir()
+            short.mkdir()
+            study.baseline.fit(dict(c, epochs=4, snapshot_every=2), data, data, long)
+            study.baseline.fit(dict(c, epochs=2, snapshot_every=0), data, data, short)
+            self.assertEqual(sorted(p.name for p in long.glob('best-e*')), ['best-e0002.pt', 'best-e0004.pt'])
+            self.assertEqual(list(short.glob('best-e*')), [])
+            a = torch.load(long/'best-e0002.pt', weights_only=True)
+            b = torch.load(short/'best.pt', weights_only=True)
+            self.assertEqual(a['epoch'], b['epoch'])
+            for k in b['weights']:
+                torch.testing.assert_close(a['weights'][k], b['weights'][k], rtol=0, atol=0)
+            rows = [json.loads(r) for r in (long/'epochs.jsonl').read_text().splitlines()]
+            self.assertEqual(rows[0]['lr_start'], c['learning_rate'])
+            self.assertTrue(all(r['lr_end'] < r['lr_start'] for r in rows))
 
     def test_tie_credit_and_permutation(self):
         scores = torch.tensor([[2, 0, 0, 0, 0], [2, 2, 1, 1, 1], [0, 1, 1, 1, 0],
@@ -142,6 +243,11 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(frozen['comparisons']['greedy']['loss_minus_reference'], -1)
 
     def test_synthetic_pipeline_and_cache(self):
+        for recipe in (V3, dict(V3, aggregation='sum', member_bits=3, sizes=[1, 4, 8, 16])):
+            with self.subTest(aggregation=recipe['aggregation']):
+                self.synthetic_pipeline(recipe)
+
+    def synthetic_pipeline(self, recipe):
         # Exercise restoration on a disposable 32-row fixture.
         splits = dict(train=np.arange(32), checkpoint=np.arange(32, 47),
                       pruning=np.arange(47, 62), explore=np.arange(62, 77))
@@ -155,8 +261,11 @@ class ProtocolTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, patch.object(study.baseline, 'read_jets', synthetic):
             out = Path(d)/'fixture'
-            c = dict(study.configuration(8, 1101), epochs=2, batch_size=16, limit=32)
+            c = dict(study.configuration(8, 1101, recipe=recipe), epochs=2, batch_size=16, limit=32)
             study.train_run(out, c, splits, *study.partitions(splits, 'checkpoint'))
+            other = dict(c, aggregation='mean' if c['aggregation'] == 'sum' else 'sum')
+            with self.assertRaisesRegex(ValueError, 'protocol mismatch'):
+                study.analyze(out, other, splits, 'pruning')
             with self.assertRaisesRegex(ValueError, 'Freeze'):
                 study.analyze(out, c, splits, 'explore')
             self.assertEqual(len(seen), 1)

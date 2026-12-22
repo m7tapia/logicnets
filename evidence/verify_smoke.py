@@ -1,12 +1,14 @@
-"""Independent audit of jsc-v3 smoke runs (train, select, explore).
+"""Independent audit of study.py smoke runs (train, select, explore).
 
 Recomputes the protocol from first principles instead of calling study.py,
 members.py or baseline.py: split permutations, smoke rows, train-only
-standardization, batch-order hashes, first-maximum checkpoint selection,
-post-quantization member scores, tie-split credit, ranking, greedy, random and
-exhaustive paths, the frozen pruning reference and exploration reuse. Only the
-model definition (ensemble.AveragingJetNeqModel) is shared with the code under
-audit. Reads the 5,120 smoke rows of runs/jets.arff and no other records.
+standardization, batch-order hashes, learning rates, first-maximum checkpoint
+selection (also for budget snapshots), post-quantization member scores, mean or
+summed aggregation, tie-split credit, ranking, greedy, random and exhaustive
+paths, the frozen pruning reference and exploration reuse. Only the model
+definition (ensemble.AveragingJetNeqModel) is shared with the code under audit.
+Supports jsc-v3 (OpenML, runs/jets.arff) and jsc-cernbox-v1 (runs/jsc_cernbox.h5)
+roots and reads only the 5,120 smoke rows of either file.
 
     PYTHONPATH=src:examples/jet_substructure:examples \\
         python evidence/verify_smoke.py <root> [smoke-xs4-1101 ...]
@@ -31,9 +33,18 @@ MD5 = 'b0cade1d843feb6199c746918453c378'
 CLASSES = 'gqwzt'
 ROLES = (('train', 524288), ('checkpoint', 32768), ('pruning', 16384), ('explore', 16384))
 SMOKE = (('train', 2048), ('checkpoint', 1024), ('pruning', 1024), ('explore', 1024))
-PRIMARY = {4: 2, 8: 4, 16: 4}
+PRIMARY = {1: 1, 4: 2, 8: 4, 16: 4}
 UNITS = 60  # lcm(1..5): exact tie credit for five classes
 EVIDENCE = Path(__file__).resolve().parent / 'jsc-v3.json'
+CERN_EVIDENCE = Path(__file__).resolve().parent / 'jsc-cernbox-v1.json'
+CERN_ROWS = 986806
+CERN_SHA256 = 'a589f4dc6efd708a75ba423c41154cd085ac6de507c4aedade661de5e53ad78d'
+CERN_ROLES = (('checkpoint', 32768), ('pruning', 32768), ('explore', 32768), ('reserve', 65536))
+# The 16 LogicNets JSC inputs and five one-hot labels, written out here on purpose.
+CERN_FEATURES = ('j_zlogz j_c1_b0_mmdt j_c1_b1_mmdt j_c1_b2_mmdt j_c2_b1_mmdt j_c2_b2_mmdt j_d2_b1_mmdt '
+                 'j_d2_b2_mmdt j_d2_a1_b1_mmdt j_d2_a1_b2_mmdt j_m2_b1_mmdt j_m2_b2_mmdt j_n2_b1_mmdt '
+                 'j_n2_b2_mmdt j_mass_mmdt j_multiplicity').split()
+CERN_LABELS = ['j_g', 'j_q', 'j_w', 'j_z', 'j_t']
 
 
 def sha(data):
@@ -57,11 +68,50 @@ def protocol_rows():
     expected = json.loads(EVIDENCE.read_text())['splits']
     for name, ids in roles.items():
         assert expected[name] == dict(n=len(ids), sha256=sha(ids.astype('<i8').tobytes())), name
+    return roles, smoke_rows(roles), reserved
+
+
+def smoke_rows(roles):
     smoke, start = {}, 0
     for name, n in SMOKE:
         smoke[name] = roles['train'][start:start + n]
         start += n
-    return roles, smoke, reserved
+    return smoke
+
+
+def cernbox_rows():
+    """train_test_split(test_size=.2, seed 42) is permutation(42) with the test first."""
+    raw = np.random.RandomState(42).permutation(CERN_ROWS)
+    n_test = -(-CERN_ROWS * 2 // 10)  # ceil(0.2 * N), as scikit-learn rounds the test size
+    test, pool = raw[:n_test], raw[n_test:]
+    dev = pool[np.random.RandomState(43).permutation(len(pool))]
+    held, start = {}, 0
+    for name, n in CERN_ROLES:
+        held[name] = dev[start:start + n]
+        start += n
+    roles = dict(train=dev[start:], **{k: held[k] for k in ('checkpoint', 'pruning', 'explore')})
+    reserved = dict(final_test=test, reserve=held['reserve'])
+    assert len(np.unique(np.concatenate([*roles.values(), *reserved.values()]))) == CERN_ROWS
+    expected = json.loads(CERN_EVIDENCE.read_text())
+    for group, ids_by_role in (('splits', roles), ('reserved', reserved)):
+        for name, ids in ids_by_role.items():
+            assert expected[group][name] == dict(n=len(ids), sha256=sha(ids.astype('<i8').tobytes())), name
+    assert n_test == 197362
+    return roles, smoke_rows(roles), np.concatenate(list(reserved.values()))
+
+
+def read_cernbox(path, ids):
+    import h5py
+    assert sha(Path(path).read_bytes()) == CERN_SHA256, 'Expected the CERNBox jvFd5MoWhGs1l5v file'
+    order = np.argsort(ids)
+    with h5py.File(path, 'r') as f:
+        table = f['t_allpar_new'].fields(CERN_FEATURES + CERN_LABELS)[np.asarray(ids)[order]]
+    x, y = np.empty((len(ids), 16), np.float32), np.empty(len(ids), np.int64)
+    x[order] = np.stack([table[k] for k in CERN_FEATURES], 1)
+    onehot = np.stack([table[k] for k in CERN_LABELS], 1)
+    assert (onehot.sum(1) == 1).all()
+    y[order] = onehot.argmax(1)
+    return x, y
 
 
 def read_rows(path, ids):
@@ -113,11 +163,12 @@ def member_scores(model, x):
         return model.ensemble[-1](raw).reshape(len(x), n, model.output_length)
 
 
-def subset_mean(scores, ids):
-    return scores[:, sorted(ids), :].sum(1) / len(ids)
+def subset_mean(scores, ids, aggregation='mean'):
+    total = scores[:, sorted(ids), :].sum(1)
+    return total / len(ids) if aggregation == 'mean' else total
 
 
-def expected_paths(scores, codes, labels, n):
+def expected_paths(scores, codes, labels, n, aggregation):
     members = list(range(n))
     acc = [tie_credit(codes[:, i, :], labels) for i in members]
     rank = sorted(members, key=lambda i: (-acc[i], i))
@@ -128,7 +179,7 @@ def expected_paths(scores, codes, labels, n):
     y = torch.from_numpy(labels)
 
     def loss(ids):
-        return cross_entropy(subset_mean(scores, ids), y).item()
+        return cross_entropy(subset_mean(scores, ids, aggregation), y).item()
 
     keep, greedy = members, [members]
     while len(keep) > 1:
@@ -142,16 +193,16 @@ def expected_paths(scores, codes, labels, n):
     return paths
 
 
-def check_role(report, scores, scale, labels, n, frozen=None):
+def check_role(report, scores, scale, labels, n, aggregation, frozen=None):
     codes = (scores / scale).round().numpy().astype(np.int64)
     y = torch.from_numpy(labels)
-    paths = frozen['paths'] if frozen else expected_paths(scores, codes, labels, n)
+    paths = frozen['paths'] if frozen else expected_paths(scores, codes, labels, n, aggregation)
     assert report['paths'] == paths, 'Selection paths differ from the independent recomputation'
     subsets = sorted({tuple(s) for p in paths.values() for s in p})
     assert set(report['metrics']) == {','.join(map(str, s)) for s in subsets}
     for s in subsets:
         got = report['metrics'][','.join(map(str, s))]
-        logits = subset_mean(scores, s)
+        logits = subset_mean(scores, s, aggregation)
         total = codes[:, list(s), :].sum(1)
         assert got['correct'] == int((logits.argmax(1) == y).sum())
         assert got['code_correct'] == int((total.argmax(1) == labels).sum())
@@ -168,13 +219,22 @@ def check_role(report, scores, scale, labels, n, frozen=None):
     return len(subsets)
 
 
-def verify(root, name, data, reader, orders_by_seed):
+def verify(root, name, data, reader, orders_by_seed, recipe=None):
     out = root / name
     n, seed = (int(v) for v in name.removeprefix('smoke-xs').split('-'))
     run = json.loads((out / 'run.json').read_text())
     c = run['config']
     assert run['status'] == 'complete' and c['smoke'] and c['ensemble_size'] == n and c['seed'] == seed
-    assert c['aggregation'] == 'mean' and c['primary_retained'] == PRIMARY[n]
+    assert c['primary_retained'] == PRIMARY[n]
+    if recipe is None:  # jsc-v3 roots prepared before recipes existed
+        assert c['aggregation'] == 'mean' and c['shared_output_bitwidth'] == 2
+    else:
+        assert c['dataset'] == recipe['dataset'] and c['aggregation'] == recipe['aggregation']
+        assert c['shared_output_bitwidth'] == recipe['member_bits'] and c['epochs'] == 20
+        assert n in recipe['sizes'] and seed in recipe['seeds']
+    # The archived common output quantizer stays at 2 bits in every recipe.
+    assert c['output_bitwidth'] == 2 and c['input_bitwidth'] == 2 and c['hidden_layers'] == [64]
+    agg = c['aggregation']
     assert run['sha256'] == sha((out / 'best.pt').read_bytes())
     for role, ids in data.items():
         assert run['active_rows'][role] == dict(n=len(ids), sha256=sha(ids.astype('<i8').tobytes()))
@@ -190,12 +250,29 @@ def verify(root, name, data, reader, orders_by_seed):
     orders_by_seed.setdefault(seed, orders)
     assert orders_by_seed[seed] == orders, 'Batch order differs across sizes for one seed'
 
+    # Learning rate: cosine warm restarts with a period of period_epochs, stepped per batch.
+    steps = -(-len(data['train']) // c['batch_size'])
+    period = steps * c['period_epochs']
+    for r in history:
+        if 'lr_end' in r:
+            t = (steps * r['epoch']) % period
+            lr = c['learning_rate'] * (1 + np.cos(np.pi * t / period)) / 2
+            assert abs(r['lr_end'] - lr) <= 1e-9 * c['learning_rate'], r['epoch']
+
     # Checkpoint: first maximum checkpoint tie-split accuracy.
     accs = [r['validation']['tie_split_accuracy_pct'] for r in history]
     epoch = 1 + accs.index(max(accs))
     ck = torch.load(out / 'best.pt', map_location='cpu', weights_only=True)
     assert epoch == run['best_epoch'] == ck['epoch']
     assert json.loads(ck['config']) == c
+    # best-eNNNN.pt: what a run stopped after NNNN epochs would have selected.
+    every = c.get('snapshot_every', 0)
+    snaps = sorted(out.glob('best-e*.pt'))
+    assert [p.name for p in snaps] == [f'best-e{e:04d}.pt' for e in range(every, c['epochs'] + 1, every)] if every else not snaps
+    for p in snaps:
+        stop = int(p.stem.removeprefix('best-e'))
+        snap = torch.load(p, map_location='cpu', weights_only=True)
+        assert snap['epoch'] == 1 + accs[:stop].index(max(accs[:stop])), p.name
 
     order = np.concatenate([data[r] for r, _ in SMOKE])
     x, y = reader(order)
@@ -210,7 +287,9 @@ def verify(root, name, data, reader, orders_by_seed):
 
     s, labels = scores_for('checkpoint')
     codes = (s / scale).round().numpy().astype(np.int64).sum(1)
-    assert run['checkpoint']['correct'] == int((subset_mean(s, range(n)).argmax(1).numpy() == labels).sum())
+    full = subset_mean(s, range(n), agg)
+    assert run['checkpoint']['correct'] == int((full.argmax(1).numpy() == labels).sum())
+    assert abs(run['checkpoint']['loss'] - cross_entropy(full, torch.from_numpy(labels)).item()) <= 1e-6
     assert abs(run['checkpoint']['tie_split_accuracy_pct'] - tie_pct(codes, labels)) < 1e-9
     assert abs(run['checkpoint']['tie_split_accuracy_pct'] - history[epoch-1]['validation']['tie_split_accuracy_pct']) < 1e-12
 
@@ -234,7 +313,7 @@ def verify(root, name, data, reader, orders_by_seed):
         # Codes must agree exactly; float scores to rounding of the scaler arithmetic.
         torch.testing.assert_close((cached / scale).round(), (s / scale).round(), rtol=0, atol=0)
         torch.testing.assert_close(cached, s, rtol=1e-6, atol=1e-6)
-        counts.append(check_role(report, s, scale, labels, n, frozen))
+        counts.append(check_role(report, s, scale, labels, n, agg, frozen))
     if run['threads'] != 4:
         print(f'WARNING {name}: trained with {run["threads"]} threads; bitwise replay assumes 4')
     if run['dirty']:
@@ -246,20 +325,31 @@ def verify(root, name, data, reader, orders_by_seed):
 
 def main(root, names=(), reader=None):
     root = Path(root)
-    roles, smoke, reserved = protocol_rows()
+    manifest = json.loads((root / 'manifest.json').read_text())
+    recipe = json.loads((root / 'recipe.json').read_text()) if (root / 'recipe.json').exists() else None
+    if manifest['protocol'] == 'jsc-cernbox-v1':
+        assert recipe and recipe['dataset'] == 'cernbox'
+        roles, smoke, reserved = cernbox_rows()
+        evidence = CERN_EVIDENCE
+        default = lambda ids: read_cernbox('runs/jsc_cernbox.h5', ids)
+    else:
+        assert manifest['protocol'] == 'jsc-v3' and (recipe is None or recipe['dataset'] == 'openml')
+        roles, smoke, reserved = protocol_rows()
+        evidence = EVIDENCE
+        default = lambda ids: read_rows('runs/jets.arff', ids)
     with np.load(root / 'indices.npz', allow_pickle=False) as saved:
         assert set(saved.files) == set(roles), 'indices.npz must hold exactly the four v3 roles'
         for k, ids in roles.items():
             np.testing.assert_array_equal(saved[k], ids)
-    assert json.loads((root / 'manifest.json').read_text())['splits'] == json.loads(EVIDENCE.read_text())['splits']
-    print('Rebuilt all four jsc-v3 roles from raw permutations; pilot test, pilot validation '
-          f'and {len(reserved)} reserved rows are excluded')
-    reader = reader or (lambda ids: read_rows('runs/jets.arff', ids))
+    assert manifest == json.loads(evidence.read_text())
+    print(f'Rebuilt all four {manifest["protocol"]} roles from raw permutations; '
+          f'{len(reserved)} held-out rows are excluded')
+    reader = reader or default
     names = list(names) or sorted(p.name for p in root.glob('smoke-xs*-*') if p.is_dir())
     assert names, 'No smoke runs found'
     orders = {}
     for name in names:
-        verify(root, name, smoke, reader, orders)
+        verify(root, name, smoke, reader, orders, recipe)
     return names
 
 

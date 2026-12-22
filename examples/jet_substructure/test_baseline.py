@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,12 @@ import yaml
 
 import baseline as run
 from ensemble import AveragingJetNeqModel
+
+
+# These tests parse every OpenML row, including the 166,000 pilot-test rows (no model is
+# scored on them). They run only on request: LOGICNETS_READ_ALL_ROWS=1.
+FULL_READ = unittest.skipUnless(run.DATA.exists() and os.environ.get('LOGICNETS_READ_ALL_ROWS') == '1',
+                                'set LOGICNETS_READ_ALL_ROWS=1 with the OpenML file to parse all rows')
 
 
 class NetworkTests(unittest.TestCase):
@@ -207,7 +214,7 @@ class DataTests(unittest.TestCase):
             np.testing.assert_array_equal(a[2], b[2])
             np.testing.assert_array_equal(a[1], b[2] % 5)
 
-    @unittest.skipUnless(run.DATA.exists(), 'download OpenML file for integration test')
+    @FULL_READ
     def test_real_input_and_splits(self):
         x, y, ids = run.read_jets(run.DATA)
         self.assertEqual(x.shape, (830000, 16))
@@ -288,7 +295,7 @@ class DataTests(unittest.TestCase):
                 self.assertGreater(net.module_list[-1].fc4.weight.grad.abs().sum().item(), 0)
 
 
-    @unittest.skipUnless(run.DATA.exists(), 'download OpenML file for integration test')
+    @FULL_READ
     def test_validation_only_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'integration'
